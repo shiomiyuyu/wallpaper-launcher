@@ -1,0 +1,3 @@
+# Windows SDK(Visual Studio)が無くてもビルドできるよう、リンカーを同梱している GNU 版の Rust を使う
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"

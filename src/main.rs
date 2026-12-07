@@ -1,0 +1,2263 @@
+//! 壁紙ランチャー
+//!
+//! デスクトップ(壁紙)をダブルクリックした時だけ、画面全体にランチャーを出す。
+//! 窓は透明で、壁紙(動く壁紙も)はそのまま透けて見える。その上に薄い黒と文字・アイコンだけを重ねる。
+//!
+//! 誤作動を防ぐ仕組み:
+//! - 一番前のウィンドウがデスクトップの時だけマウスを見る(ゲーム中などは見ない)
+//! - カーソルの下がデスクトップの時だけ数える
+//! - 画面全体のマウスを横取りするフック(WH_MOUSE_LL)は使わない。
+//!   「前面のウィンドウが変わった」という通知(SetWinEventHook)だけを受け取る。
+//!
+//! 時間のかかる仕事(アプリ一覧・アイコンの読み込み)は裏の作業用スレッドで行い、
+//! 終わったら窓にメッセージ(WM_APP_RESULT)で知らせて描き直す。
+
+// コンソール(黒い画面)を出さない。ログを見たい時は、出力をファイルへ向けて起動する
+// (例: Start-Process ... -RedirectStandardOutput log.txt)
+#![windows_subsystem = "windows"]
+
+mod apps;
+mod config;
+mod power;
+mod shell;
+mod stats;
+mod ui;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+use apps::{App, Icon};
+use config::{Config, Web, is_folder};
+use ui::{Field, FolderView, Hit, Row, SettingsView, Tile, View, WebTile};
+
+/// マウスの状態を見る間隔(ミリ秒)。デスクトップが前面の時だけ動く。
+const POLL_MS: u32 = 10;
+const TIMER_POLL: usize = 1;
+/// 時計と PC の状態を描き直す間隔(表示中だけ)
+const TIMER_CLOCK: usize = 2;
+/// アプリの長押しを待つタイマー
+const TIMER_LONG: usize = 3;
+/// 長押しとみなす時間(ミリ秒)
+const LONG_MS: u32 = 400;
+/// つかんだアプリを他のアプリに重ねたまま、これだけ待つとフォルダーを作る印が出る(ミリ秒)
+const TIMER_MERGE: usize = 4;
+const MERGE_MS: u32 = 450;
+/// 並べ替えは、行き先の上でこれだけ止まってから動かす(ミリ秒)。
+/// すぐ動かすと、別のアプリへ重ねに行く途中で相手がよけてしまい、フォルダーが作れないため
+const TIMER_REORDER: usize = 5;
+/// 開く時の動き(ふわっと浮き上がりながら現れる)。長さと、下からずらし始める量(DIP)
+const TIMER_MOTION: usize = 6;
+/// 見回り: 前面がデスクトップなのに見ていない時に気づく(0.25秒おき、前面を1回調べるだけ)。
+/// パソコンを立ち上げた直後は、エクスプローラーより先に起動するので、
+/// デスクトップが前面になっても「前面が変わった」通知が来ないことがある(推測)ため
+const TIMER_WATCH: usize = 7;
+const WATCH_MS: u32 = 250;
+const MOTION_MS: f32 = 220.0;
+const MOTION_RISE: f32 = 28.0;
+/// 閉じる動きの長さ(開くより少し短く)と、沈む量(DIP)
+const CLOSE_MS: f32 = 160.0;
+const CLOSE_SINK: f32 = 16.0;
+const REORDER_MS: u32 = 250;
+/// 押したまま、これ以上(DIP)動かしたら長押しを待たずにつかむ
+const DRAG_START: f32 = 8.0;
+/// 作業用スレッドから「結果が届いた」と知らせるメッセージ
+const WM_APP_RESULT: u32 = WM_APP + 1;
+/// 検索の結果として並べるアプリの数の上限
+const MAX_RESULTS: usize = 16;
+
+/// 作業用スレッドへの頼みごと
+enum Req {
+    Enumerate,
+    Icon(String, u32),
+}
+
+/// 作業用スレッドからの結果
+enum Resp {
+    Apps(Vec<App>),
+    Icon(String, u32, Option<Icon>),
+}
+
+/// 知らせのメッセージを送ったかどうか(届く前に何度も送らないため)
+static WAKE: AtomicBool = AtomicBool::new(false);
+
+/// これより明るい壁紙なら、色の自動で黒い文字にする(0〜1)
+const BRIGHT_LUMA: f32 = 0.55;
+
+struct SetState {
+    tab: usize,
+    scroll: f32,
+    /// 色タブ: 何の色を変えているか(0 文字 / 1 幕 / 2 強調)と、色選びの位置(色相, 鮮やかさ, 明るさ)
+    target: usize,
+    hsv: (f32, f32, f32),
+}
+
+impl SetState {
+    fn new(tab: usize) -> SetState {
+        SetState { tab, scroll: 0.0, target: 0, hsv: (0.0, 0.0, 1.0) }
+    }
+}
+
+struct State {
+    launcher: HWND,
+    visible: bool,
+    polling: bool,
+    prev_down: bool,
+    last_click: Option<(Instant, POINT)>,
+    /// ランチャーをクリックで閉じた時刻(その押し下げを次のダブルクリックの1回目に数えないため)
+    closed_by_click: Option<Instant>,
+    stats: stats::Stats,
+    config: Config,
+    apps: Vec<App>,
+    enumerating: bool,
+    /// アイコン(アプリの id, ピクセルの大きさ)→ 画像。取れなかった物は None
+    icons: HashMap<(String, u32), Option<Icon>>,
+    requested: HashSet<(String, u32)>,
+    worker: Option<Sender<Req>>,
+    results: Option<Receiver<Resp>>,
+    dpi: f32,
+    // 入力
+    focus: Field,
+    search: String,
+    set_query: String,
+    web_name: String,
+    web_url: String,
+    /// IME などから届いた UTF-16 の前半(サロゲートペアの片割れ)
+    pending_high: Option<u16>,
+    // 画面の状態
+    power_open: bool,
+    /// 確認待ちの電源の項目(もう一度押すと実行)
+    power_armed: Option<usize>,
+    settings: Option<SetState>,
+    hover: Option<Hit>,
+    // 前回描いた物(クリックの判定に使う)
+    hits: Vec<(D2D_RECT_F, Hit)>,
+    tile_ids: Vec<String>,
+    web_idx: Vec<usize>,
+    row_ids: Vec<String>,
+    list_h: f32,
+    /// アプリを押した所: (並びの位置, x, y)。離したら起動、長押しか動かしたら並べ替え
+    press: Option<(usize, f32, f32)>,
+    /// 並べ替え中: (つかんだアプリの id, 行き先の位置, マウスの x, y)
+    drag: Option<(String, usize, f32, f32)>,
+    /// 大きいフォルダーの中のアプリを押した時: フォルダーの中の何番目か
+    press_sub: Option<usize>,
+    /// 前回描いたアプリの場所: (場所全体, 重ねる先の四角, 並びの位置)。並べ替えの行き先とフォルダー作りに使う
+    tile_rects: Vec<(D2D_RECT_F, D2D_RECT_F, usize)>,
+    /// つかんだアプリを重ねている先: (並びの位置, 待ち終わったか)
+    merge: Option<(usize, bool)>,
+    /// 止まるのを待っている並べ替えの行き先
+    reorder: Option<usize>,
+    /// 開いているフォルダーの id と、その中に描いたアプリ・枠
+    folder_open: Option<String>,
+    folder_ids: Vec<String>,
+    folder_box: D2D_RECT_F,
+    /// フォルダーの中のアプリをつかんで、枠の外にいる(離すとフォルダーから出す)
+    drag_out: bool,
+    /// アプリの段のスクロール位置と、全部の段の数
+    app_scroll: usize,
+    app_rows: usize,
+    /// ホイールの回した量のたまり(タッチパッドは少しずつ届くので、1目盛り分たまったら送る)
+    wheel_acc: i32,
+    /// 開いた時の下の画面を明るいと判断したか、と読んだ結果(色の自動に使う)
+    bright: bool,
+    under: ui::Under,
+    /// 開く時の動きを始めた時刻と、ずらし始める量(ピクセル)
+    motion: Option<(Instant, i32)>,
+    motion_frames: u32,
+    /// 閉じる動きの途中なら、始めた時刻・始めた濃さ・始めたずれ・閉じる理由
+    closing: Option<(Instant, u8, i32, String)>,
+    /// 色タブで、ドラッグしている所(色の四角・色相の帯・濃さの帯)と、その場所
+    pick_drag: Option<Hit>,
+    pick_rects: [D2D_RECT_F; 3],
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State {
+        launcher: HWND::default(),
+        visible: false,
+        polling: false,
+        prev_down: false,
+        last_click: None,
+        closed_by_click: None,
+        stats: stats::Stats::default(),
+        config: Config::default(),
+        apps: Vec::new(),
+        enumerating: false,
+        icons: HashMap::new(),
+        requested: HashSet::new(),
+        worker: None,
+        results: None,
+        dpi: 96.0,
+        focus: Field::Main,
+        search: String::new(),
+        set_query: String::new(),
+        web_name: String::new(),
+        web_url: String::new(),
+        pending_high: None,
+        power_open: false,
+        power_armed: None,
+        settings: None,
+        hover: None,
+        hits: Vec::new(),
+        tile_ids: Vec::new(),
+        web_idx: Vec::new(),
+        row_ids: Vec::new(),
+        list_h: 0.0,
+        press: None,
+        drag: None,
+        press_sub: None,
+        tile_rects: Vec::new(),
+        merge: None,
+        reorder: None,
+        folder_open: None,
+        folder_ids: Vec::new(),
+        folder_box: D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 },
+        drag_out: false,
+        app_scroll: 0,
+        app_rows: 0,
+        wheel_acc: 0,
+        bright: false,
+        under: ui::Under::default(),
+        motion: None,
+        motion_frames: 0,
+        closing: None,
+        pick_drag: None,
+        pick_rects: [D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }; 3],
+    });
+    static UI: RefCell<Option<ui::Ui>> = const { RefCell::new(None) };
+}
+
+/// 起動からの経過時間つきでログを出す
+/// 常駐中(タスクから起動)は画面に出力が無いので、config.json の隣の log.txt にも書く。
+/// 起動のたびに空にし、LOG_MAX 行で書くのをやめる(大きくしないため)
+const LOG_MAX: u32 = 400;
+/// 裏のスレッドからも書けるよう、プロセスで1つ
+static LOG_FILE: std::sync::Mutex<Option<(std::fs::File, u32)>> = std::sync::Mutex::new(None);
+/// ログの時刻の起点(裏のスレッドからも読めるように)
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+fn open_log_file() {
+    if std::env::vars().any(|(k, _)| k.starts_with("WL_")) {
+        return; // テストの起動は、常駐中のログを消さない
+    }
+    let p = config::path().with_file_name("log.txt");
+    if let Ok(f) = std::fs::File::create(p) {
+        *LOG_FILE.lock().unwrap() = Some((f, 0));
+    }
+}
+
+fn log(msg: &str) {
+    use std::io::Write;
+    let t = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
+    println!("[{t:8.3}] {msg}");
+    if let Ok(mut l) = LOG_FILE.lock() {
+        if let Some((f, n)) = l.as_mut() {
+            if *n < LOG_MAX {
+                let _ = writeln!(f, "[{t:8.3}] {msg}");
+                *n += 1;
+            }
+        }
+    }
+}
+
+fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// そのウィンドウがデスクトップ(壁紙の面)に属しているか
+fn is_desktop(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let name = class_name(root);
+    name == "Progman" || name == "WorkerW"
+}
+
+fn left_button_down() -> bool {
+    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+}
+
+fn cursor_pos() -> POINT {
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    pt
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+// ───────── 作業用スレッド ─────────
+
+fn spawn_worker(hwnd: HWND) -> (Sender<Req>, Receiver<Resp>) {
+    let (tx, rx) = channel::<Req>();
+    let (rtx, rrx) = channel::<Resp>();
+    let target = hwnd.0 as isize; // HWND はスレッドをまたいで渡せないので数で渡す
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        for req in rx {
+            let resp = match req {
+                Req::Enumerate => Resp::Apps(apps::enumerate().unwrap_or_default()),
+                Req::Icon(id, px) => {
+                    let icon = apps::icon(&id, px);
+                    Resp::Icon(id, px, icon)
+                }
+            };
+            if rtx.send(resp).is_err() {
+                break;
+            }
+            if !WAKE.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    let _ = PostMessageW(HWND(target as _), WM_APP_RESULT, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
+    (tx, rrx)
+}
+
+fn send(req: Req) {
+    STATE.with(|s| {
+        if let Some(w) = &s.borrow().worker {
+            let _ = w.send(req);
+        }
+    });
+}
+
+fn request_enumerate() {
+    let go = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let go = !s.enumerating;
+        s.enumerating = true;
+        go
+    });
+    if go {
+        send(Req::Enumerate);
+    }
+}
+
+/// 足りないアイコンを頼む
+fn request_icons(ids: &[String], px: u32) {
+    let need: Vec<String> = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let mut need = Vec::new();
+        for id in ids {
+            let key = (id.clone(), px);
+            if !s.icons.contains_key(&key) && !s.requested.contains(&key) {
+                s.requested.insert(key);
+                need.push(id.clone());
+            }
+        }
+        need
+    });
+    for id in need {
+        send(Req::Icon(id, px));
+    }
+}
+
+fn main_px(dpi: f32) -> u32 {
+    (ui::ICON * dpi / 96.0).round() as u32
+}
+
+fn row_px(dpi: f32) -> u32 {
+    (ui::ROW_ICON * dpi / 96.0).round() as u32
+}
+
+/// 作業用スレッドの結果を受け取る
+fn on_results(hwnd: HWND) {
+    WAKE.store(false, Ordering::Release);
+    let mut got_apps = false;
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(rx) = s.results.take() else { return };
+        while let Ok(r) = rx.try_recv() {
+            match r {
+                Resp::Apps(list) => {
+                    s.enumerating = false;
+                    if !list.is_empty() {
+                        if s.config.on_apps(&list) {
+                            s.config.save();
+                        }
+                        s.apps = list;
+                        got_apps = true;
+                    }
+                }
+                Resp::Icon(id, px, icon) => {
+                    s.requested.remove(&(id.clone(), px));
+                    s.icons.insert((id, px), icon);
+                }
+            }
+        }
+        s.results = Some(rx);
+    });
+    if got_apps {
+        log(&format!("アプリ一覧を読んだ({} 件)", STATE.with(|s| s.borrow().apps.len())));
+        // 画面に並べるアプリのアイコンは先に取っておく(開いた時にすぐ出るように)
+        let (pinned, dpi) = STATE.with(|s| {
+            let s = s.borrow();
+            (s.config.shown_apps(), s.dpi)
+        });
+        request_icons(&pinned, main_px(dpi));
+    }
+    if STATE.with(|s| s.borrow().visible) {
+        redraw(hwnd);
+    }
+}
+
+// ───────── ダブルクリックの検知 ─────────
+
+fn start_polling() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if !s.polling {
+            unsafe { SetTimer(s.launcher, TIMER_POLL, POLL_MS, None) };
+            s.polling = true;
+        }
+        // 前面が切り替わった原因の1回目のクリックは、この通知より先に起きている。
+        // 今ボタンが押されていれば、それを1回目として数える。
+        // ただし、ランチャーを閉じるために押したクリックは数えない
+        // (数えると、すぐ次のクリックでまた開いてしまう)。
+        let down = left_button_down();
+        let dbl_ms = unsafe { GetDoubleClickTime() } as u128;
+        let just_closed = s.closed_by_click.is_some_and(|t| t.elapsed().as_millis() <= dbl_ms);
+        s.prev_down = down;
+        s.last_click = if down && !just_closed { Some((Instant::now(), cursor_pos())) } else { None };
+    });
+}
+
+fn stop_polling() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.polling {
+            let _ = unsafe { KillTimer(s.launcher, TIMER_POLL) };
+            s.polling = false;
+        }
+        s.last_click = None;
+    });
+}
+
+/// 前面のウィンドウが変わった時に Windows から呼ばれる
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // 表示中に前面がほかへ移ったら、必ず隠す
+    // (WM_ACTIVATE の「非アクティブ」が届かないことがあったため)
+    let launcher = STATE.with(|s| s.borrow().launcher);
+    if hwnd != launcher && unsafe { IsWindowVisible(launcher).as_bool() } {
+        hide_launcher(launcher, "前面が移った");
+    }
+    if is_desktop(hwnd) {
+        log("前面: デスクトップ → マウスを見始める");
+        start_polling();
+    } else {
+        let was = STATE.with(|s| s.borrow().polling);
+        if was {
+            log(&format!("前面: {} → マウスを見るのをやめる", class_name(hwnd)));
+        }
+        stop_polling();
+    }
+}
+
+/// マウスを見る(デスクトップが前面の時だけ呼ばれる)
+fn poll() {
+    // 念のため、前面がまだデスクトップか確かめる
+    let fg = unsafe { GetForegroundWindow() };
+    if !is_desktop(fg) {
+        log(&format!("前面が {} に変わっていた → マウスを見るのをやめる", if fg.is_invalid() { "なし".to_string() } else { class_name(fg) }));
+        stop_polling();
+        return;
+    }
+    let down = left_button_down();
+    let rising = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let r = down && !s.prev_down;
+        s.prev_down = down;
+        r
+    });
+    if !rising {
+        return;
+    }
+    let pt = cursor_pos();
+    let under = unsafe { WindowFromPoint(pt) };
+    if !is_desktop(under) {
+        log(&format!("クリック: 下が {} なので数えない", class_name(under)));
+        STATE.with(|s| s.borrow_mut().last_click = None);
+        return;
+    }
+    let now = Instant::now();
+    let dbl_ms = unsafe { GetDoubleClickTime() } as u128;
+    let cx = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
+    let cy = unsafe { GetSystemMetrics(SM_CYDOUBLECLK) };
+    let is_double = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let hit = match s.last_click {
+            Some((t, p)) => {
+                now.duration_since(t).as_millis() <= dbl_ms && (pt.x - p.x).abs() <= cx / 2 && (pt.y - p.y).abs() <= cy / 2
+            }
+            None => false,
+        };
+        s.last_click = if hit { None } else { Some((now, pt)) };
+        hit
+    });
+    if is_double {
+        show_launcher(pt, now);
+    }
+}
+
+// ───────── 表示と非表示 ─────────
+
+/// カーソルのある画面全体にランチャーを出す
+fn show_launcher(pt: POINT, clicked_at: Instant) {
+    let hwnd = STATE.with(|s| s.borrow().launcher);
+    // 閉じる動きの途中なら、先に閉じ切ってから開き直す
+    if STATE.with(|s| s.borrow().closing.is_some()) {
+        finish_hide(hwnd, "開き直し");
+    }
+    unsafe {
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut info);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let dpi = dpi_x as f32;
+        let rc = info.rcMonitor;
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+
+        // 0. 色を自動にしている時は、開く直前の画面(窓はまだ隠れている)の明るさを測る
+        let auto = STATE.with(|s| s.borrow().config.theme.auto);
+        let under = if auto {
+            let t = Instant::now();
+            let u = ui::read_under(rc);
+            log(&format!("下の画面: 明るさ {:.2} 平均 #{:06X} 色み {:?}({:.1} ms)", u.luma, u.avg, u.hue.map(|h| h.round()), ms(t)));
+            u
+        } else {
+            ui::Under::default()
+        };
+        // 撮影テスト用: 明るい画面と判断させる
+        let bright = match std::env::var("WL_TEST_BRIGHT") {
+            Ok(b) => b == "1",
+            Err(_) => under.luma > BRIGHT_LUMA,
+        };
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.bright = bright;
+            s.under = under;
+        });
+
+        // 1. 透明な画像に描いて窓に渡してから、見せる(描く前の中身が一瞬出ないように)
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, rc.left, rc.top, w, h, SWP_NOACTIVATE);
+        let t = Instant::now();
+        let prepared = UI.with(|u| {
+            let mut u = u.borrow_mut();
+            // 描く部品は表示のたびに作り、隠したら全部捨てる(常駐中のメモリを小さく保つため)
+            if u.is_none() {
+                *u = Some(ui::Ui::new()?);
+            }
+            u.as_mut().unwrap().prepare(hwnd, POINT { x: rc.left, y: rc.top }, w as u32, h as u32, dpi)
+        });
+        if let Err(e) = prepared {
+            log(&format!("描く準備に失敗: {e:?}"));
+        }
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.visible = true;
+            s.dpi = dpi;
+            s.search.clear();
+            s.pending_high = None;
+            s.focus = Field::Main;
+            s.stats.update();
+            // 撮影テスト用: 設定画面・電源の項目・検索を開いた状態で出す
+            if let Ok(t) = std::env::var("WL_TEST_SETTINGS") {
+                s.settings = Some(SetState::new(t.parse().unwrap_or(0)));
+                s.focus = if t == "1" { Field::WebName } else { Field::SetSearch };
+                sync_pick(&mut s);
+            }
+            if std::env::var("WL_TEST_POWER").is_ok() {
+                s.power_open = true;
+            }
+            if let Ok(q) = std::env::var("WL_TEST_SEARCH") {
+                s.search = q;
+            }
+            if let Ok(f) = std::env::var("WL_TEST_FOLDER") {
+                s.folder_open = Some(f);
+            }
+        });
+        // 開く時の動き: 透明・少し下 から始める(Windows の「アニメーション効果」がオフなら動かさない)
+        let rise = if animations_on() { (MOTION_RISE * dpi / 96.0).round() as i32 } else { 0 };
+        if rise > 0 {
+            UI.with(|u| {
+                if let Some(ui) = u.borrow_mut().as_mut() {
+                    ui.set_motion(0, rise);
+                }
+            });
+        }
+        redraw(hwnd);
+        let t_draw = ms(t);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        if rise > 0 {
+            STATE.with(|s| s.borrow_mut().motion = Some((Instant::now(), rise)));
+            SetTimer(hwnd, TIMER_MOTION, 10, None);
+        }
+
+        // 2. 前に出す。他のプロセスが前面の時は SetForegroundWindow が断られることがあるので、
+        //    前面のスレッドに一時的につないでから前に出す。
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        let attached = fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        SetTimer(hwnd, TIMER_CLOCK, 1000, None);
+        let _ = DwmFlush(); // 画面に反映されるまで待つ(時間を測るため)
+        log(&format!(
+            "表示 {}x{} dpi{}: 描画 {:.1} ms / クリックから画面反映まで {:.1} ms",
+            w,
+            h,
+            dpi,
+            t_draw,
+            ms(clicked_at)
+        ));
+    }
+    // 新しく入れたアプリに気づけるよう、開くたびに一覧を読み直す(裏で)
+    request_enumerate();
+}
+
+/// Windows の設定の「アニメーション効果」がオンか
+fn animations_on() -> bool {
+    let mut on = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut BOOL as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
+
+/// 開く時の動きを1こま進める(描き直さず、窓の濃さと位置だけ変える)
+fn motion_step(hwnd: HWND) {
+    if let Some((start, from_fade, from_shift, why)) = STATE.with(|s| s.borrow().closing.clone()) {
+        let t = (start.elapsed().as_secs_f32() * 1000.0 / CLOSE_MS).min(1.0);
+        // 最初はゆっくり、最後に速く消える
+        let e = t * t;
+        let sink = (CLOSE_SINK * STATE.with(|s| s.borrow().dpi) / 96.0).round();
+        UI.with(|u| {
+            if let Some(ui) = u.borrow_mut().as_mut() {
+                ui.set_motion((from_fade as f32 * (1.0 - e)).round() as u8, from_shift + (sink * e).round() as i32);
+                ui.present();
+            }
+        });
+        STATE.with(|s| s.borrow_mut().motion_frames += 1);
+        if t >= 1.0 {
+            let frames = STATE.with(|s| std::mem::take(&mut s.borrow_mut().motion_frames));
+            log(&format!("閉じる動き: {frames} こま / {:.0} ms", ms(start)));
+            finish_hide(hwnd, &why);
+        }
+        return;
+    }
+    let Some((start, rise)) = STATE.with(|s| s.borrow().motion) else {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_MOTION);
+        }
+        return;
+    };
+    let t = (start.elapsed().as_secs_f32() * 1000.0 / MOTION_MS).min(1.0);
+    STATE.with(|s| s.borrow_mut().motion_frames += 1);
+    // 最初に速く、最後にゆっくり止まる
+    let e = 1.0 - (1.0 - t).powi(3);
+    UI.with(|u| {
+        if let Some(ui) = u.borrow_mut().as_mut() {
+            ui.set_motion((255.0 * e).round() as u8, (rise as f32 * (1.0 - e)).round() as i32);
+            ui.present();
+        }
+    });
+    if t >= 1.0 {
+        let frames = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.motion = None;
+            std::mem::take(&mut s.motion_frames)
+        });
+        log(&format!("開く動き: {frames} こま / {:.0} ms", ms(start)));
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_MOTION);
+        }
+    }
+}
+
+/// ランチャーを閉じる。アニメーション効果がオンなら、薄れながら少し沈んでから隠す。
+/// 動いている間はクリックを下へ通し(WS_EX_TRANSPARENT)、キーも受けない。
+fn hide_launcher(hwnd: HWND, why: &str) {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+    }
+    if STATE.with(|s| s.borrow().closing.is_some()) {
+        return;
+    }
+    // 終了・描けない時・計測テストは、動かさずにすぐ隠す
+    let quick = matches!(why, "終了" | "描く先が使えなくなった" | "計測") || !animations_on();
+    let from = UI.with(|u| u.borrow().as_ref().map(|ui| ui.motion()));
+    let Some((fade, shift)) = from.filter(|_| !quick) else {
+        return finish_hide(hwnd, why);
+    };
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.motion = None;
+        s.motion_frames = 0;
+        s.closing = Some((Instant::now(), fade, shift, why.to_string()));
+    });
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_CLOCK);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as isize);
+        SetTimer(hwnd, TIMER_MOTION, 10, None);
+    }
+}
+
+/// 本当に隠して、表示中の状態を片付ける
+fn finish_hide(hwnd: HWND, why: &str) {
+    close_folder();
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_TRANSPARENT.0 as isize));
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = KillTimer(hwnd, TIMER_CLOCK);
+        let _ = KillTimer(hwnd, TIMER_MOTION);
+    }
+    UI.with(|u| *u.borrow_mut() = None);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.visible = false;
+        s.motion = None;
+        s.closing = None;
+        s.settings = None;
+        s.power_open = false;
+        s.power_armed = None;
+        s.hover = None;
+        s.focus = Field::Main;
+        s.search.clear();
+        s.set_query.clear();
+        s.hits.clear();
+        s.press = None;
+        s.press_sub = None;
+        s.drag = None;
+        s.merge = None;
+        s.reorder = None;
+        s.drag_out = false;
+        s.app_scroll = 0;
+        s.wheel_acc = 0;
+        // アイコンは、画面に並べるアプリの物だけ残す(メモリを小さく保つため)
+        let px = main_px(s.dpi);
+        let keep: HashSet<String> = s.config.shown_apps().into_iter().collect();
+        s.icons.retain(|(id, p), _| *p == px && keep.contains(id));
+    });
+    log(&format!("隠す({why})"));
+}
+
+// ───────── 描く ─────────
+
+fn matches(name: &str, q: &str) -> bool {
+    name.to_lowercase().contains(&q.to_lowercase())
+}
+
+fn icon_of<'a>(s: &'a State, id: &str, px: u32) -> Option<&'a Icon> {
+    s.icons.get(&(id.to_string(), px)).and_then(|o| o.as_ref())
+}
+
+/// フォルダーの中のアプリのうち、今このPCにある物(並び順)
+fn folder_apps(s: &State, fid: &str) -> Vec<String> {
+    let have: HashSet<&str> = s.apps.iter().map(|a| a.id.as_str()).collect();
+    s.config.folders.get(fid).map(|f| f.apps.iter().filter(|a| have.contains(a.as_str())).cloned().collect()).unwrap_or_default()
+}
+
+/// 並びの1個(アプリかフォルダー)を描く形にする。出せない物(一覧に無いアプリ・中身の無いフォルダー)は None
+fn tile_of<'a>(s: &'a State, by_id: &HashMap<&'a str, &'a App>, id: &str, px: u32) -> Option<Tile<'a>> {
+    if is_folder(id) {
+        let f = s.config.folders.get(id)?;
+        let known: Vec<&App> = f.apps.iter().filter_map(|a| by_id.get(a.as_str()).copied()).collect();
+        if known.is_empty() {
+            return None;
+        }
+        let n = if f.big { 7 } else { 4 };
+        Some(Tile {
+            name: &f.name,
+            icon: None,
+            new: known.iter().any(|a| s.config.is_new(&a.id)),
+            minis: Some(known.iter().take(n).map(|a| icon_of(s, &a.id, px)).collect()),
+            big: f.big,
+        })
+    } else {
+        let a = by_id.get(id)?;
+        Some(Tile {
+            name: &a.name,
+            icon: icon_of(s, &a.id, px),
+            new: s.config.is_new(&a.id),
+            minis: None,
+            big: false,
+        })
+    }
+}
+
+/// その1個を描くのに要るアイコン(フォルダーなら中の先頭の数個)
+fn icon_ids(s: &State, id: &str) -> Vec<String> {
+    if is_folder(id) {
+        let n = if s.config.folders.get(id).is_some_and(|f| f.big) { 7 } else { 4 };
+        folder_apps(s, id).into_iter().take(n).collect()
+    } else {
+        vec![id.to_string()]
+    }
+}
+
+/// 描き直す。描く先が壊れていたら(画面の設定が変わった等)隠す
+fn redraw(hwnd: HWND) {
+    let result = STATE.with(|st| {
+        let guard = st.borrow();
+        let s: &State = &guard;
+        let (mpx, rpx) = (main_px(s.dpi), row_px(s.dpi));
+        let by_id: HashMap<&str, &App> = s.apps.iter().map(|a| (a.id.as_str(), a)).collect();
+        // 画面の並び(アプリとフォルダー)。一覧に無いアプリ・中身の無いフォルダーは出さない
+        let entries: Vec<&str> = s.config.pinned.iter().map(|x| x.as_str()).filter(|id| tile_of(s, &by_id, id, mpx).is_some()).collect();
+        let in_folder = s.folder_open.is_some();
+
+        // 画面に並べる物: 検索していなければ並び、していれば全部のアプリから(画面に出ている物を先に)
+        let q = s.search.trim();
+        let mut ghost = None;
+        let shown: Vec<String> = if q.is_empty() {
+            // 並べ替え中は、つかんだ物を行き先へ動かした並びで見せる
+            let mut v = entries.clone();
+            if !in_folder {
+                if let Some((id, target, gx, gy)) = &s.drag {
+                    if let Some(from) = v.iter().position(|a| a == id) {
+                        let a = v.remove(from);
+                        let to = (*target).min(v.len());
+                        v.insert(to, a);
+                        ghost = Some((to, *gx, *gy));
+                    }
+                }
+            }
+            v.iter().map(|x| x.to_string()).collect()
+        } else {
+            let first: Vec<&App> = s.config.shown_apps().iter().filter_map(|id| by_id.get(id.as_str()).copied()).collect();
+            let mut v: Vec<&App> = first.into_iter().filter(|a| matches(&a.name, q)).collect();
+            v.extend(s.apps.iter().filter(|a| matches(&a.name, q) && !s.config.is_shown(&a.id)));
+            // 名前が検索語で始まる物 → 単語の頭が合う物 → それ以外、の順(同じ組の中では画面に出ている物が先のまま)
+            let ql = q.to_lowercase();
+            v.sort_by_key(|a| {
+                let n = a.name.to_lowercase();
+                if n.starts_with(&ql) {
+                    0
+                } else if n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&ql)) {
+                    1
+                } else {
+                    2
+                }
+            });
+            v.truncate(MAX_RESULTS);
+            v.iter().map(|a| a.id.clone()).collect()
+        };
+        let tiles: Vec<Tile> = shown.iter().filter_map(|id| tile_of(s, &by_id, id, mpx)).collect();
+        let mut need: Vec<String> = shown.iter().flat_map(|id| icon_ids(s, id)).collect();
+        let layout_rows = ui::pack(&entries.iter().map(|id| s.config.folders.get(*id).is_some_and(|f| f.big)).collect::<Vec<_>>()).1;
+        let web_idx: Vec<usize> = (0..s.config.webs.len()).filter(|&i| q.is_empty() || matches(&s.config.webs[i].name, q)).collect();
+        let webs: Vec<WebTile> = web_idx.iter().map(|&i| WebTile { name: &s.config.webs[i].name, url: &s.config.webs[i].url }).collect();
+        let all_webs: Vec<WebTile> = s.config.webs.iter().map(|w| WebTile { name: &w.name, url: &w.url }).collect();
+        let hint = if !q.is_empty() {
+            (tiles.is_empty() && webs.is_empty()).then_some("見つかりません")
+        } else if s.apps.is_empty() {
+            Some("アプリの一覧を読み込み中…")
+        } else if entries.is_empty() {
+            Some("⚙ からアプリを選ぶと、ここに並びます")
+        } else {
+            None
+        };
+
+        // 開いているフォルダー
+        let mut folder_ids: Vec<String> = Vec::new();
+        let folder = s.folder_open.as_ref().and_then(|fid| s.config.folders.get(fid)).map(|f| {
+            let mut ids: Vec<&str> = f.apps.iter().map(|x| x.as_str()).filter(|a| by_id.contains_key(a)).collect();
+            let mut fghost = None;
+            if let Some((id, target, gx, gy)) = &s.drag {
+                if let Some(from) = ids.iter().position(|a| a == id) {
+                    let a = ids.remove(from);
+                    let to = (*target).min(ids.len());
+                    ids.insert(to, a);
+                    fghost = Some((to, *gx, *gy));
+                }
+            }
+            folder_ids = ids.iter().map(|x| x.to_string()).collect();
+            FolderView {
+                name: &f.name,
+                apps: ids.iter().filter_map(|id| tile_of(s, &by_id, id, mpx)).collect(),
+                ghost: fghost,
+                out: s.drag_out,
+                big: f.big,
+            }
+        });
+        need.extend(folder_ids.iter().cloned());
+
+        // 設定画面の一覧
+        let mut row_ids = Vec::new();
+        let settings = s.settings.as_ref().map(|ss| {
+            let sq = s.set_query.trim();
+            let list: Vec<&App> = s.apps.iter().filter(|a| sq.is_empty() || matches(&a.name, sq)).collect();
+            row_ids = list.iter().map(|a| a.id.clone()).collect();
+            SettingsView {
+                tab: ss.tab,
+                query: &s.set_query,
+                rows: list
+                    .iter()
+                    .map(|a| Row { name: &a.name, icon: icon_of(s, &a.id, rpx), new: s.config.is_new(&a.id), on: s.config.is_shown(&a.id) })
+                    .collect(),
+                scroll: ss.scroll,
+                web_name: &s.web_name,
+                web_url: &s.web_url,
+                screen: if ss.tab == 3 {
+                    ui::ScreenView {
+                        autostart: shell::autostart_enabled(),
+                        icons_hidden: shell::icons_visible() == Some(false),
+                        autohide: shell::taskbar_autohide(),
+                        power_confirm: !s.config.power_no_confirm,
+                    }
+                } else {
+                    ui::ScreenView::default()
+                },
+                color: ui::ColorView {
+                    auto: s.config.theme.auto,
+                    tint: s.config.theme.auto_tint,
+                    tinted: tinted(s),
+                    bright: s.bright,
+                    target: ss.target,
+                    hsv: ss.hsv,
+                },
+            }
+        });
+        let stats = s.stats.text();
+        let view = View {
+            search: &s.search,
+            stats: &stats,
+            apps: tiles,
+            layout_rows,
+            webs,
+            all_webs,
+            hint,
+            power_open: s.power_open,
+            power_armed: s.power_armed,
+            hover: s.hover,
+            focus: s.focus,
+            settings,
+            ghost,
+            app_scroll: s.app_scroll,
+            merge: s.merge.filter(|m| m.1).map(|m| m.0),
+            folder,
+            pal: palette(s),
+        };
+        UI.with(|u| u.borrow_mut().as_mut().map(|ui| (ui.draw(&view), ui.dpi()))).map(|(out, dpi)| (out, dpi, shown, web_idx, row_ids, folder_ids, need))
+    });
+    let Some((out, dpi, tile_ids, web_idx, row_ids, folder_ids, need)) = result else { return };
+    if !out.ok {
+        hide_launcher(hwnd, "描く先が使えなくなった");
+        return;
+    }
+    // 見えている物のうち、アイコンがまだ無い物を頼む
+    let rows_need: Vec<String> = row_ids.get(out.rows_drawn.clone()).map(|r| r.to_vec()).unwrap_or_default();
+    request_icons(&need, main_px(dpi));
+    request_icons(&rows_need, row_px(dpi));
+    move_ime(hwnd, out.caret, dpi);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.tile_rects = if s.folder_open.is_some() { out.folder_tiles } else { out.tiles };
+        s.hits = out.hits;
+        s.tile_ids = tile_ids;
+        s.folder_ids = folder_ids;
+        s.folder_box = out.folder_box;
+        s.web_idx = web_idx;
+        s.row_ids = row_ids;
+        s.list_h = out.list_h;
+        s.app_rows = out.app_rows;
+        s.app_scroll = s.app_scroll.min(out.app_rows.saturating_sub(ui::MAX_ROWS));
+        s.pick_rects = out.pick;
+    });
+}
+
+// ───────── アプリの並べ替え(長押しでつかむ) ─────────
+
+/// つかむ(並べ替えは、検索していない時だけ)
+fn begin_drag(hwnd: HWND, x: f32, y: f32) {
+    let started = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some((i, _, _)) = s.press.take() else { return false };
+        s.press_sub = None;
+        let in_folder = s.folder_open.is_some();
+        if !in_folder && !s.search.is_empty() {
+            return false;
+        }
+        let list = if in_folder { &s.folder_ids } else { &s.tile_ids };
+        let Some(id) = list.get(i).cloned() else { return false };
+        s.drag = Some((id, i, x, y));
+        true
+    });
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_LONG);
+    }
+    if started {
+        log("並べ替え: つかんだ");
+        redraw(hwnd);
+    }
+}
+
+/// つかんだまま動かした。他のアプリのアイコンに重ねたら(少し待つと)フォルダーを作る印、
+/// それ以外は一番近い場所を行き先にする(止まってから動かす)
+fn drag_move(hwnd: HWND, x: f32, y: f32) {
+    // タイマーをどうするか: Some(true) = 始める, Some(false) = 止める
+    let (merge_t, reorder_t) = STATE.with(|st| {
+        let mut guard = st.borrow_mut();
+        let s: &mut State = &mut guard;
+        let in_folder = s.folder_open.is_some();
+        if in_folder {
+            s.drag_out = !ui::contains(&s.folder_box, x, y);
+        }
+        let Some(d) = s.drag.as_mut() else { return (None, None) };
+        d.2 = x;
+        d.3 = y;
+        let ghost_at = d.1;
+        // フォルダーの中・フォルダーをつかんでいる時は、フォルダーを作らない。
+        // 重ねたとみなす範囲は、アイコンより一回り広く(名前の所も少し含む)
+        let over = if in_folder || is_folder(&d.0) {
+            None
+        } else {
+            s.tile_rects
+                .iter()
+                .find(|(_, b, i)| *i != ghost_at && x >= b.left - 12.0 && x < b.right + 12.0 && y >= b.top - 10.0 && y < b.bottom + 14.0)
+                .map(|t| t.2)
+        };
+        if let Some(j) = over {
+            let reorder_t = s.reorder.take().map(|_| false);
+            if s.merge.map(|m| m.0) != Some(j) {
+                s.merge = Some((j, false));
+                return (Some(true), reorder_t);
+            }
+            return (None, reorder_t);
+        }
+        let merge_t = s.merge.take().map(|_| false);
+        let mut reorder_t = None;
+        if !(in_folder && s.drag_out) {
+            let dist = |r: &D2D_RECT_F| {
+                let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                (cx - x).powi(2) + (cy - y).powi(2)
+            };
+            // 見えている段のアプリだけが候補(並びの中の位置で持つ)
+            if let Some(best) = s.tile_rects.iter().min_by(|a, b| dist(&a.0).total_cmp(&dist(&b.0))).map(|t| t.2) {
+                if best == d.1 {
+                    reorder_t = s.reorder.take().map(|_| false);
+                } else if s.reorder != Some(best) {
+                    s.reorder = Some(best);
+                    reorder_t = Some(true);
+                }
+            }
+        }
+        (merge_t, reorder_t)
+    });
+    unsafe {
+        for (t, id, ms_) in [(merge_t, TIMER_MERGE, MERGE_MS), (reorder_t, TIMER_REORDER, REORDER_MS)] {
+            match t {
+                Some(true) => {
+                    SetTimer(hwnd, id, ms_, None);
+                }
+                Some(false) => {
+                    let _ = KillTimer(hwnd, id);
+                }
+                None => {}
+            }
+        }
+    }
+    redraw(hwnd);
+}
+
+/// 並びの中で at の物を to へ動かす
+fn moved(mut order: Vec<String>, at: usize, to: Option<usize>) -> Vec<String> {
+    if let Some(to) = to {
+        if !order.is_empty() {
+            let a = order.remove(at.min(order.len() - 1));
+            order.insert(to.min(order.len()), a);
+        }
+    }
+    order
+}
+
+/// 見た目の並びを保存する。並びに出ていない物(一覧に無いアプリなど)は後ろに残す
+fn commit_order(s: &mut State, mut order: Vec<String>) {
+    for id in &s.config.pinned {
+        if !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    s.config.pinned = order;
+}
+
+/// 離した: 並べ替え中なら確定して保存(フォルダー作り・フォルダーから出すも)、そうでなければ押した物を起動か開く
+fn on_button_up(hwnd: HWND) {
+    // 色選びのドラッグを終えたら保存(動かしている間は書かない)
+    if STATE.with(|s| s.borrow_mut().pick_drag.take()).is_some() {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        STATE.with(|s| s.borrow().config.save());
+        return;
+    }
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_LONG);
+        let _ = KillTimer(hwnd, TIMER_MERGE);
+        let _ = KillTimer(hwnd, TIMER_REORDER);
+        let _ = ReleaseCapture();
+    }
+    let (press, sub, drag, merge, folder, out, reorder) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let out = std::mem::take(&mut s.drag_out);
+        let reorder = s.reorder.take();
+        (s.press.take(), s.press_sub.take(), s.drag.take(), s.merge.take(), s.folder_open.clone(), out, reorder)
+    });
+    if let Some((id, at, _, _)) = drag {
+        let what = STATE.with(|st| {
+            let mut guard = st.borrow_mut();
+            let s: &mut State = &mut guard;
+            let what = if let Some(fid) = &folder {
+                let what = if out {
+                    s.config.take_out(fid, &id);
+                    "フォルダーから出した"
+                } else {
+                    // 止まるのを待っていた行き先があれば、そこへ
+                    let mut order = moved(s.folder_ids.clone(), at, reorder);
+                    if let Some(f) = s.config.folders.get_mut(fid) {
+                        for a in &f.apps {
+                            if !order.contains(a) {
+                                order.push(a.clone());
+                            }
+                        }
+                        f.apps = order;
+                    }
+                    "フォルダーの中を並べ替えた"
+                };
+                // 1個だけになってフォルダーが無くなったら閉じる
+                if !s.config.folders.contains_key(fid) {
+                    s.folder_open = None;
+                    s.focus = Field::Main;
+                }
+                what
+            } else if let Some((j, ready)) = merge {
+                if ready {
+                    if let Some(t) = s.tile_ids.get(j).cloned() {
+                        s.config.merge(&id, &t);
+                    }
+                    "フォルダーにまとめた"
+                } else {
+                    // 待たずに離した: その場所へ並べ替え
+                    let order = moved(s.tile_ids.clone(), at, Some(j));
+                    commit_order(s, order);
+                    "並べ替えた"
+                }
+            } else {
+                // 止まるのを待っていた行き先があれば、そこへ
+                let order = moved(s.tile_ids.clone(), at, reorder);
+                commit_order(s, order);
+                "並べ替えた"
+            };
+            s.config.save();
+            what
+        });
+        log(&format!("並べ替え: {what}(保存した)"));
+        redraw(hwnd);
+        return;
+    }
+    let Some((i, _, _)) = press else { return };
+    enum Act {
+        Launch(String),
+        Open(String),
+    }
+    let act = STATE.with(|s| {
+        let s = s.borrow();
+        if folder.is_some() {
+            return s.folder_ids.get(i).cloned().map(Act::Launch);
+        }
+        let id = s.tile_ids.get(i).cloned()?;
+        if let Some(k) = sub {
+            folder_apps(&s, &id).get(k).cloned().map(Act::Launch)
+        } else if is_folder(&id) {
+            Some(Act::Open(id))
+        } else {
+            Some(Act::Launch(id))
+        }
+    });
+    match act {
+        Some(Act::Launch(id)) => launch_app(hwnd, &id),
+        Some(Act::Open(id)) => {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.folder_open = Some(id);
+                s.focus = Field::Main;
+                s.power_open = false;
+            });
+            redraw(hwnd);
+        }
+        None => {}
+    }
+}
+
+/// フォルダーを閉じる(名前が空なら「フォルダー」に戻して保存)
+fn close_folder() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(fid) = s.folder_open.take() {
+            if let Some(f) = s.config.folders.get_mut(&fid) {
+                let name = f.name.trim().to_string();
+                f.name = if name.is_empty() { "フォルダー".into() } else { name };
+            }
+            s.config.save();
+        }
+        if s.focus == Field::FolderName {
+            s.focus = Field::Main;
+        }
+    });
+}
+
+/// IME の変換中の文字を、文字を入れている欄の文字の終わりに出す
+fn move_ime(hwnd: HWND, caret: (f32, f32), dpi: f32) {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let k = dpi / 96.0;
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT { x: (caret.0 * k) as i32, y: (caret.1 * k) as i32 },
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &form);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+// ───────── 操作 ─────────
+
+fn hit_at(x: f32, y: f32) -> Option<Hit> {
+    STATE.with(|s| s.borrow().hits.iter().rev().find(|(r, _)| ui::contains(r, x, y)).map(|(_, h)| *h))
+}
+
+/// マウスの位置(窓の中のピクセル)を DIP にする
+fn to_dip(lp: LPARAM) -> (f32, f32) {
+    let x = (lp.0 & 0xFFFF) as i16 as f32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+    let k = 96.0 / STATE.with(|s| s.borrow().dpi);
+    (x * k, y * k)
+}
+
+fn launch_app(hwnd: HWND, id: &str) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let ok = apps::launch(id);
+    log(&format!("起動 {id}: {}", if ok { "成功" } else { "失敗" }));
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.config.launched.insert(id.to_string()) {
+            s.config.save();
+        }
+    });
+    hide_launcher(hwnd, "アプリを起動");
+}
+
+fn open_web(hwnd: HWND, i: usize) {
+    let url = STATE.with(|s| s.borrow().config.webs.get(i).map(|w| w.url.clone()));
+    if let Some(url) = url {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+        let ok = apps::open_url(&url);
+        log(&format!("Web を開く {url}: {}", if ok { "成功" } else { "失敗" }));
+    }
+    hide_launcher(hwnd, "Web を開く");
+}
+
+// ───────── 色(⚙ の「色」タブ) ─────────
+
+/// 開いている間に下の画面を読み直す(動く壁紙の色が変わっても追う)。1秒ごと。
+/// 画面にはランチャー自身も写るので、自分が描いた分を差し引いて下の色を戻す(ui::Ui::read_under_live)。
+/// ランチャーは撮影から外さない(配信や録画にも写るように。ユーザーの希望)
+fn follow_under() {
+    let (go, was) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.visible && s.config.theme.auto && std::env::var("WL_TEST_BRIGHT").is_err(), s.bright)
+    });
+    if !go {
+        return;
+    }
+    let t = Instant::now();
+    let Some(u) = UI.with(|u| u.borrow().as_ref().and_then(|ui| ui.read_under_live())) else { return };
+    // 境目の近くで行ったり来たりしないよう、切り替える明るさに幅を持たせる
+    let bright = if was { u.luma > BRIGHT_LUMA - 0.04 } else { u.luma > BRIGHT_LUMA + 0.04 };
+    if std::env::var("WL_TEST_FOLLOW").is_ok() {
+        log(&format!("読み直し: 明るさ {:.2} 平均 #{:06X} 色み {:?}({:.1} ms)", u.luma, u.avg, u.hue.map(|h| h.round()), ms(t)));
+    }
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.under = u;
+        s.bright = bright;
+    });
+}
+
+/// 実際に使う色(自動の時は壁紙の明るさで決めた色)
+fn palette(s: &State) -> ui::Palette {
+    let t = &s.config.theme;
+    let (mut fg, veil) = t.resolved(s.bright);
+    let mut accent = t.accent;
+    if tinted(s) {
+        if let Some(h) = s.under.hue {
+            // 文字の後ろの色 = 下の画面の平均に幕を重ねた色。それと見分けやすい色を選ぶ
+            let bg = ui::mix(s.under.avg, veil, t.veil_alpha.max(0.02));
+            (fg, accent) = ui::tint_colors(h, bg, s.bright);
+        }
+    }
+    ui::Palette { fg, veil, veil_alpha: t.veil_alpha, accent }
+}
+
+/// 下の画面の色みを取り入れているか(自動で、色みを取り入れる設定で、下の画面に色みがある)
+fn tinted(s: &State) -> bool {
+    let t = &s.config.theme;
+    t.auto && t.auto_tint && s.under.hue.is_some()
+}
+
+/// 色選びの位置を、今変えている物の色に合わせる
+fn sync_pick(s: &mut State) {
+    let p = palette(s);
+    if let Some(ss) = s.settings.as_mut() {
+        ss.hsv = ui::rgb_to_hsv([p.fg, p.veil, p.accent][ss.target.min(2)]);
+    }
+}
+
+/// 今変えている物(文字・幕・強調)に色を入れる。文字か幕を変えたら自動は切る
+fn set_color(s: &mut State, c: u32) {
+    let target = s.settings.as_ref().map_or(0, |ss| ss.target);
+    let p = palette(s);
+    let was_tinted = tinted(s);
+    let t = &mut s.config.theme;
+    if target < 2 && t.auto {
+        // 自動で決めていた色を出発点にする(他の色が急に変わらないように)
+        t.text = p.fg;
+        t.veil = p.veil;
+        t.accent = p.accent;
+        t.auto = false;
+    } else if target == 2 && was_tinted {
+        // 強調を自分で選んだら、色みの取り入れは切る(文字と幕の自動は残す)
+        t.auto_tint = false;
+    }
+    match target {
+        0 => t.text = c,
+        1 => t.veil = c,
+        _ => t.accent = c,
+    }
+}
+
+/// 色の四角・色相の帯・濃さの帯の、マウスの位置の値にする
+fn pick_at(h: Hit, x: f32, y: f32) {
+    STATE.with(|st| {
+        let mut guard = st.borrow_mut();
+        let s: &mut State = &mut guard;
+        let [sq, hb, al] = s.pick_rects;
+        let frac = |v: f32, a: f32, b: f32| if b > a { ((v - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+        if h == Hit::ThemeAlpha {
+            s.config.theme.veil_alpha = (frac(x, al.left, al.right) * 0.8 * 100.0).round() / 100.0;
+            return;
+        }
+        let Some(ss) = s.settings.as_mut() else { return };
+        let (mut hue, mut sat, mut val) = ss.hsv;
+        if h == Hit::ThemeSV {
+            sat = frac(x, sq.left, sq.right);
+            val = 1.0 - frac(y, sq.top, sq.bottom);
+        } else {
+            hue = frac(y, hb.top, hb.bottom) * 360.0;
+        }
+        ss.hsv = (hue, sat, val);
+        set_color(s, ui::hsv_to_rgb(hue, sat, val));
+    });
+}
+
+fn close_settings() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.settings = None;
+        s.pick_drag = None;
+        s.focus = Field::Main;
+        s.set_query.clear();
+        // 設定画面用の小さいアイコンは捨てる
+        let px = main_px(s.dpi);
+        s.icons.retain(|(_, p), _| *p == px);
+    });
+}
+
+fn add_web() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let mut url = s.web_url.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        if !url.contains("://") {
+            url = format!("https://{url}");
+        }
+        let mut name = s.web_name.trim().to_string();
+        if name.is_empty() {
+            name = url.split("://").nth(1).unwrap_or(&url).split('/').next().unwrap_or(&url).to_string();
+        }
+        s.config.webs.push(Web { name, url });
+        s.config.save();
+        s.web_name.clear();
+        s.web_url.clear();
+        s.focus = Field::WebName;
+    });
+}
+
+fn on_click(hwnd: HWND, x: f32, y: f32) {
+    let hit = hit_at(x, y);
+    let power_was_open = STATE.with(|s| s.borrow().power_open);
+    // 電源の項目を開いている時は、項目以外を押したら閉じるだけ
+    if power_was_open && !matches!(hit, Some(Hit::PowerItem(_)) | Some(Hit::Power)) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.power_open = false;
+            s.power_armed = None;
+        });
+        if hit.is_none() {
+            redraw(hwnd);
+            return;
+        }
+    }
+    match hit {
+        None => {
+            STATE.with(|s| s.borrow_mut().closed_by_click = Some(Instant::now()));
+            hide_launcher(hwnd, "クリック");
+            return;
+        }
+        Some(Hit::App(i)) | Some(Hit::FolderApp(i)) | Some(Hit::BigApp(i, _)) => {
+            // 起動は離した時。押したままなら長押しで並べ替え
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.press = Some((i, x, y));
+                s.press_sub = if let Some(Hit::BigApp(_, k)) = hit { Some(k) } else { None };
+            });
+            unsafe {
+                SetTimer(hwnd, TIMER_LONG, LONG_MS, None);
+                SetCapture(hwnd);
+            }
+            return;
+        }
+        Some(Hit::Web(i)) => {
+            if let Some(j) = STATE.with(|s| s.borrow().web_idx.get(i).copied()) {
+                open_web(hwnd, j);
+            }
+            return;
+        }
+        Some(Hit::PowerItem(i)) => {
+            // 再起動とシャットダウンは、1回目は「もう一度押すと…」にするだけ(設定で確認しないこともできる)
+            let wait = STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                let need = ui::power_needs_confirm(i) && !s.config.power_no_confirm && s.power_armed != Some(i);
+                s.power_armed = if need { Some(i) } else { None };
+                need
+            });
+            if wait {
+                redraw(hwnd);
+                return;
+            }
+            if i == 4 {
+                log("ランチャーを終了");
+                hide_launcher(hwnd, "終了");
+                unsafe { PostQuitMessage(0) };
+                return;
+            }
+            hide_launcher(hwnd, ui::POWER_ITEMS[i]);
+            log(&format!("電源: {}", ui::POWER_ITEMS[i]));
+            power::run(i);
+            return;
+        }
+        Some(Hit::AppsUp) => return scroll_apps(hwnd, -1),
+        Some(Hit::AppsDown) => return scroll_apps(hwnd, 1),
+        Some(Hit::Power) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.power_open = !power_was_open;
+            s.power_armed = None;
+        }),
+        Some(Hit::Gear) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.settings = Some(SetState::new(0));
+            s.focus = Field::SetSearch;
+        }),
+        Some(Hit::SetOutside) | Some(Hit::SetClose) => close_settings(),
+        Some(Hit::SetBox) => {}
+        Some(Hit::FolderOutside) => close_folder(),
+        Some(Hit::FolderBox) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.focus == Field::FolderName {
+                s.focus = Field::Main;
+                s.config.save();
+            }
+        }),
+        Some(Hit::FolderName) => STATE.with(|s| s.borrow_mut().focus = Field::FolderName),
+        Some(Hit::FolderSize) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(fid) = s.folder_open.clone() {
+                if let Some(f) = s.config.folders.get_mut(&fid) {
+                    f.big = !f.big;
+                }
+                s.config.save();
+            }
+        }),
+        Some(Hit::SetTab(t)) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(ss) = s.settings.as_mut() {
+                ss.tab = t;
+            }
+            s.focus = match t {
+                0 => Field::SetSearch,
+                1 => Field::WebName,
+                _ => Field::Main,
+            };
+            sync_pick(&mut s);
+        }),
+        Some(Hit::ThemeAuto) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.config.theme.auto = !s.config.theme.auto;
+            s.config.save();
+            sync_pick(&mut s);
+        }),
+        Some(Hit::ThemeTint) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.config.theme.auto_tint = !s.config.theme.auto_tint;
+            s.config.save();
+            sync_pick(&mut s);
+        }),
+        Some(Hit::ShellIcons) => {
+            let hidden = shell::icons_visible() == Some(false);
+            shell::set_icons_visible(hidden);
+            log(&format!("デスクトップのアイコン: {}", if hidden { "見せる" } else { "隠す" }));
+        }
+        Some(Hit::ShellAutostart) => {
+            let on = !shell::autostart_enabled();
+            let ok = shell::set_autostart(on);
+            log(&format!("パソコンを立ち上げた時に起動: {on}({})", if ok { "できた" } else { "失敗" }));
+        }
+        Some(Hit::ShellConfirm) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.config.power_no_confirm = !s.config.power_no_confirm;
+            s.config.save();
+        }),
+        Some(Hit::ShellTaskbar) => {
+            let on = !shell::taskbar_autohide();
+            shell::set_taskbar_autohide(on);
+            log(&format!("タスクバーを自動で隠す: {on}"));
+        }
+        Some(Hit::ThemeTarget(i)) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(ss) = s.settings.as_mut() {
+                ss.target = i;
+            }
+            sync_pick(&mut s);
+        }),
+        Some(Hit::ThemeSwatch(k)) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let c = ui::SWATCHES[k];
+            set_color(&mut s, c);
+            if let Some(ss) = s.settings.as_mut() {
+                ss.hsv = ui::rgb_to_hsv(c);
+            }
+            s.config.save();
+        }),
+        Some(Hit::ThemeReset) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.config.theme = config::Theme::default();
+            s.config.save();
+            sync_pick(&mut s);
+        }),
+        Some(h @ (Hit::ThemeSV | Hit::ThemeHue | Hit::ThemeAlpha)) => {
+            // 押した所の色にして、そのままドラッグで動かせるようにする
+            STATE.with(|s| s.borrow_mut().pick_drag = Some(h));
+            unsafe { SetCapture(hwnd) };
+            pick_at(h, x, y);
+        }
+        Some(Hit::SetSearch) => STATE.with(|s| s.borrow_mut().focus = Field::SetSearch),
+        Some(Hit::WebName) => STATE.with(|s| s.borrow_mut().focus = Field::WebName),
+        Some(Hit::WebUrl) => STATE.with(|s| s.borrow_mut().focus = Field::WebUrl),
+        Some(Hit::WebAdd) => add_web(),
+        Some(Hit::WebDel(i)) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if i < s.config.webs.len() {
+                s.config.webs.remove(i);
+                s.config.save();
+            }
+        }),
+        Some(Hit::Toggle(i)) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(id) = s.row_ids.get(i).cloned() {
+                s.config.toggle_pin(&id);
+                s.config.save();
+            }
+        }),
+    }
+    redraw(hwnd);
+}
+
+fn on_mouse_move(hwnd: HWND, x: f32, y: f32) {
+    if let Some(h) = STATE.with(|s| s.borrow().pick_drag) {
+        pick_at(h, x, y);
+        return redraw(hwnd);
+    }
+    let (press, dragging) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.press, s.drag.is_some())
+    });
+    if dragging {
+        return drag_move(hwnd, x, y);
+    }
+    if let Some((_, px, py)) = press {
+        if (x - px).hypot(y - py) > DRAG_START {
+            begin_drag(hwnd, x, y);
+            return drag_move(hwnd, x, y);
+        }
+        return;
+    }
+    let hit = hit_at(x, y);
+    let changed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let changed = s.hover != hit;
+        s.hover = hit;
+        changed
+    });
+    if changed {
+        redraw(hwnd);
+    }
+}
+
+/// アプリの段を送る(+1 で下へ)
+fn scroll_apps(hwnd: HWND, step: i32) {
+    let changed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let max = s.app_rows.saturating_sub(ui::MAX_ROWS) as i32;
+        let next = (s.app_scroll as i32 + step).clamp(0, max) as usize;
+        let changed = next != s.app_scroll;
+        s.app_scroll = next;
+        changed
+    });
+    if changed {
+        // 並べ替え中なら、送った先の段で行き先を選び直す
+        let d = STATE.with(|s| s.borrow().drag.as_ref().map(|d| (d.2, d.3)));
+        redraw(hwnd);
+        if let Some((x, y)) = d {
+            drag_move(hwnd, x, y);
+        }
+    }
+}
+
+fn on_wheel(hwnd: HWND, delta: i16) {
+    if STATE.with(|s| s.borrow().folder_open.is_some()) {
+        return;
+    }
+    // 設定画面を開いていなければ、アプリの段を送る
+    if STATE.with(|s| s.borrow().settings.is_none()) {
+        let steps = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.wheel_acc += delta as i32;
+            let steps = s.wheel_acc / 120;
+            s.wheel_acc -= steps * 120;
+            steps
+        });
+        if steps != 0 {
+            scroll_apps(hwnd, -steps); // ホイールを奥へ回す(正の値)と上へ
+        }
+        return;
+    }
+    let changed = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let max = (s.row_ids.len() as f32 * ui::ROW_H - s.list_h).max(0.0);
+        let Some(ss) = s.settings.as_mut() else { return false };
+        if ss.tab != 0 {
+            return false;
+        }
+        let next = (ss.scroll - delta as f32 / 120.0 * ui::ROW_H * 3.0).clamp(0.0, max);
+        let changed = next != ss.scroll;
+        ss.scroll = next;
+        changed
+    });
+    if changed {
+        redraw(hwnd);
+    }
+}
+
+/// 文字を入れている欄の文字列を書き換える
+fn with_field<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    STATE.with(|st| {
+        let mut guard = st.borrow_mut();
+        let s: &mut State = &mut guard;
+        let target = match s.focus {
+            Field::Main => &mut s.search,
+            Field::SetSearch => &mut s.set_query,
+            Field::WebName => &mut s.web_name,
+            Field::WebUrl => &mut s.web_url,
+            Field::FolderName => {
+                let fid = s.folder_open.clone().unwrap_or_default();
+                match s.config.folders.get_mut(&fid) {
+                    Some(fo) => &mut fo.name,
+                    None => &mut s.search,
+                }
+            }
+        };
+        f(target)
+    })
+}
+
+/// クリップボードの文字を読む
+fn clipboard_text(hwnd: HWND) -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        OpenClipboard(hwnd).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|h| {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(g);
+            Some(s)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+fn on_enter(hwnd: HWND) {
+    let focus = STATE.with(|s| s.borrow().focus);
+    match focus {
+        Field::Main => {
+            let (app, web) = STATE.with(|s| {
+                let s = s.borrow();
+                (s.tile_ids.first().cloned(), s.web_idx.first().copied())
+            });
+            if let Some(id) = app {
+                launch_app(hwnd, &id);
+            } else if let Some(i) = web {
+                open_web(hwnd, i);
+            }
+        }
+        Field::WebName => {
+            STATE.with(|s| s.borrow_mut().focus = Field::WebUrl);
+            redraw(hwnd);
+        }
+        Field::WebUrl => {
+            add_web();
+            redraw(hwnd);
+        }
+        Field::FolderName => {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.focus = Field::Main;
+                s.config.save();
+            });
+            redraw(hwnd);
+        }
+        Field::SetSearch => {}
+    }
+}
+
+/// 文字が入力された(IME で確定した文字もここに来る)
+fn on_char(hwnd: HWND, unit: u16) {
+    // フォルダーを開いている時は、名前を書き換えている時だけ文字を受ける。設定の色タブでは受けない
+    if STATE.with(|s| {
+        let s = s.borrow();
+        (s.folder_open.is_some() && s.focus != Field::FolderName) || s.settings.as_ref().is_some_and(|ss| ss.tab >= 2)
+    }) {
+        return;
+    }
+    match unit {
+        0x0D => return on_enter(hwnd),
+        0x09 => {
+            // Tab: Web の名前 ↔ URL
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.focus = match s.focus {
+                    Field::WebName => Field::WebUrl,
+                    Field::WebUrl => Field::WebName,
+                    f => f,
+                };
+            });
+        }
+        0x16 => {
+            // Ctrl+V: 貼り付け(改行は除く)
+            if let Some(t) = clipboard_text(hwnd) {
+                let t: String = t.chars().filter(|c| !c.is_control()).collect();
+                with_field(|f| f.push_str(&t));
+            }
+        }
+        0x08 => {
+            with_field(|f| {
+                f.pop();
+            });
+        }
+        0xD800..=0xDBFF => {
+            STATE.with(|s| s.borrow_mut().pending_high = Some(unit));
+            return;
+        }
+        0xDC00..=0xDFFF => {
+            let high = STATE.with(|s| s.borrow_mut().pending_high.take());
+            match high {
+                Some(h) => {
+                    let c = String::from_utf16_lossy(&[h, unit]);
+                    with_field(|f| f.push_str(&c));
+                }
+                None => return,
+            }
+        }
+        u if u < 0x20 || u == 0x7F => return, // その他の制御文字は文字として入れない
+        u => {
+            if let Some(c) = char::from_u32(u as u32) {
+                with_field(|f| f.push(c));
+            }
+        }
+    }
+    // 検索が変わったら一覧を先頭へ
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.focus == Field::Main {
+            s.app_scroll = 0;
+        }
+        if s.focus == Field::SetSearch {
+            if let Some(ss) = s.settings.as_mut() {
+                ss.scroll = 0.0;
+            }
+        }
+    });
+    redraw(hwnd);
+}
+
+fn on_escape(hwnd: HWND) {
+    // 並べ替え中なら、やめて元の並びに戻す
+    let was_dragging = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.press = None;
+        s.merge = None;
+        s.reorder = None;
+        s.drag_out = false;
+        s.drag.take().is_some()
+    });
+    if was_dragging {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_MERGE);
+            let _ = KillTimer(hwnd, TIMER_REORDER);
+            let _ = ReleaseCapture();
+        }
+        return redraw(hwnd);
+    }
+    enum Act {
+        Settings,
+        Rename,
+        Folder,
+        Power,
+        Clear,
+        Hide,
+    }
+    let act = STATE.with(|s| {
+        let s = s.borrow();
+        if s.settings.is_some() {
+            Act::Settings
+        } else if s.focus == Field::FolderName {
+            Act::Rename
+        } else if s.folder_open.is_some() {
+            Act::Folder
+        } else if s.power_open {
+            Act::Power
+        } else if !s.search.is_empty() {
+            Act::Clear
+        } else {
+            Act::Hide
+        }
+    });
+    match act {
+        Act::Settings => close_settings(),
+        Act::Rename => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.focus = Field::Main;
+            s.config.save();
+        }),
+        Act::Folder => close_folder(),
+        Act::Power => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.power_open = false;
+            s.power_armed = None;
+        }),
+        Act::Clear => STATE.with(|s| s.borrow_mut().search.clear()),
+        Act::Hide => return hide_launcher(hwnd, "Esc"),
+    }
+    redraw(hwnd);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // 閉じる動きの途中は、キーとマウスを受けない
+    let input = (WM_KEYFIRST..=WM_KEYLAST).contains(&msg) || (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg);
+    if input && STATE.with(|s| s.borrow().closing.is_some()) {
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    match msg {
+        WM_TIMER if wp.0 == TIMER_POLL => {
+            poll();
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_WATCH => {
+            let (polling, visible) = STATE.with(|s| {
+                let s = s.borrow();
+                (s.polling, s.visible)
+            });
+            if !polling && !visible {
+                let fg = unsafe { GetForegroundWindow() };
+                if is_desktop(fg) {
+                    log(&format!("見回り: 前面が {} なのに見ていなかった → マウスを見始める", class_name(fg)));
+                    start_polling();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_MOTION => {
+            motion_step(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_CLOCK => {
+            STATE.with(|s| s.borrow_mut().stats.update());
+            follow_under();
+            redraw(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_RESULT => {
+            on_results(hwnd);
+            LRESULT(0)
+        }
+        // 透明な窓の中身は UpdateLayeredWindow で渡すので、WM_PAINT では描かない
+        // (ValidateRect だと WM_PAINT が止まらず届き続けたことがあったので、正式な BeginPaint/EndPaint で受ける)
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_LBUTTONDOWN => {
+            let (x, y) = to_dip(lp);
+            on_click(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            if STATE.with(|s| s.borrow().settings.is_some()) {
+                close_settings();
+                redraw(hwnd);
+            } else {
+                STATE.with(|s| s.borrow_mut().closed_by_click = Some(Instant::now()));
+                hide_launcher(hwnd, "右クリック");
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            on_button_up(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_REORDER => {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_REORDER);
+            }
+            // 止まったので、待っていた行き先へ動かす
+            STATE.with(|st| {
+                let mut guard = st.borrow_mut();
+                let s: &mut State = &mut guard;
+                if let (Some(to), Some(d)) = (s.reorder.take(), s.drag.as_mut()) {
+                    d.1 = to;
+                }
+            });
+            redraw(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_MERGE => {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_MERGE);
+            }
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                if let Some(m) = s.merge.as_mut() {
+                    m.1 = true;
+                }
+            });
+            redraw(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_LONG => {
+            let p = STATE.with(|s| s.borrow().press);
+            if let Some((_, x, y)) = p {
+                begin_drag(hwnd, x, y);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = to_dip(lp);
+            on_mouse_move(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            on_wheel(hwnd, ((wp.0 >> 16) & 0xFFFF) as u16 as i16);
+            LRESULT(0)
+        }
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let (hand, dragging) = STATE.with(|s| {
+                let s = s.borrow();
+                (s.hover.is_some_and(|h| h.clickable()), s.drag.is_some())
+            });
+            let cur = if dragging {
+                IDC_SIZEALL
+            } else if hand {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            unsafe { SetCursor(LoadCursorW(None, cur).unwrap_or_default()) };
+            LRESULT(1)
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                // どの窓に前面を取られたか(立ち上げ直後に開いた直後に消えた件を調べるため)
+                let other = HWND(lp.0 as _);
+                if !other.is_invalid() {
+                    log(&format!("前面を取った窓: {}", class_name(other)));
+                }
+                hide_launcher(hwnd, "他を触った");
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+            on_escape(hwnd);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            on_char(hwnd, wp.0 as u16);
+            LRESULT(0)
+        }
+        // 大きさと位置は自分で画面に合わせるので、dpi が変わった時の自動の変更は受けない
+        WM_DPICHANGED => LRESULT(0),
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn main() -> Result<()> {
+    STARTED.get_or_init(Instant::now);
+    // 自動起動の登録・解除だけして終わる(register-startup.ps1 から使う): --autostart on|off
+    // 終了コード 0 = できた、1 = 失敗
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--autostart") {
+        let on = args.get(2).map(String::as_str) != Some("off");
+        std::process::exit(if shell::set_autostart(on) { 0 } else { 1 });
+    }
+    // 確認用: デスクトップのアイコンとタスクバーの状態を見る・変える(status / hide / show)。変えたら終わる
+    if let Ok(cmd) = std::env::var("WL_TEST_SHELL") {
+        match cmd.as_str() {
+            "hide" => {
+                shell::set_icons_visible(false);
+                shell::set_taskbar_autohide(true);
+            }
+            "show" => {
+                shell::set_icons_visible(true);
+                shell::set_taskbar_autohide(false);
+            }
+            _ => {}
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        println!("アイコンが見えている: {:?} / タスクバーを自動で隠す: {} / 自動起動: {}", shell::icons_visible(), shell::taskbar_autohide(), shell::autostart_enabled());
+        return Ok(());
+    }
+    unsafe {
+        // アプリの起動(ShellExecuteEx)に COM が要る
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    // 計測用: アプリ一覧とアイコンの取得時間を測って終わる
+    if std::env::var("WL_TEST_APPS").as_deref() == Ok("1") {
+        let t = Instant::now();
+        let list = apps::enumerate()?;
+        println!("アプリ {} 件 / {:.1} ms", list.len(), ms(t));
+        // 全部の名前と id を出す(アイコンの時間は先頭の8個だけ測る)
+        for (i, a) in list.iter().enumerate() {
+            if i < 8 {
+                let t = Instant::now();
+                let ic = apps::icon(&a.id, 48);
+                println!("  {} | {} | アイコン {:?} {:.1} ms", a.name, a.id, ic.map(|i| (i.w, i.h)), ms(t));
+            } else {
+                println!("  {} | {} | -", a.name, a.id);
+            }
+        }
+        return Ok(());
+    }
+    // 二重起動を防ぐ: すでに動いていたら何もせずに終わる(2つ動くと、ランチャーが2枚出てしまう)。
+    // 撮影・計測のテスト(WL_ で始まる環境変数を付けて起動)は、常駐中でも動かせるように除く
+    if !std::env::vars().any(|(k, _)| k.starts_with("WL_")) {
+        unsafe {
+            let m = CreateMutexW(None, false, w!(r"Local\WallpaperLauncher.Single"));
+            if m.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
+                println!("すでに動いているので終わります");
+                return Ok(());
+            }
+            // m は終わるまで持っておく(閉じると印が消える)。そのまま手放さない
+            std::mem::forget(m);
+        }
+    }
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let instance = GetModuleHandleW(None)?;
+        let class = w!("WallpaperLauncher");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+            class,
+            w!("壁紙ランチャー"),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            None,
+            None,
+            HINSTANCE(instance.0),
+            None,
+        )?;
+        // アイコンを先に取っておく大きさは、主の画面の拡大率に合わせる
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = GetDpiForMonitor(MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let (tx, rx) = spawn_worker(hwnd);
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.launcher = hwnd;
+            s.dpi = dpi_x as f32;
+            s.config = Config::load();
+            s.worker = Some(tx);
+            s.results = Some(rx);
+            s.stats.update(); // CPU は前回との差で測るので、最初に1回測っておく
+        });
+        request_enumerate();
+
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        open_log_file();
+        log("起動しました。壁紙をダブルクリックするとランチャーが出ます(終了は ⏻ →「ランチャーを終了」)");
+        {
+            let fg = GetForegroundWindow();
+            log(&format!(
+                "Windows が立ち上がってから {:.1} 秒 / 今の前面: {} / エクスプローラーのデスクトップ: {}",
+                windows::Win32::System::SystemInformation::GetTickCount64() as f64 / 1000.0,
+                if fg.is_invalid() { "なし".to_string() } else { class_name(fg) },
+                if FindWindowW(w!("Progman"), None).is_ok() { "ある" } else { "まだ無い" }
+            ));
+        }
+        SetTimer(hwnd, TIMER_WATCH, WATCH_MS, None);
+        // 1回目の表示を速くする下ごしらえ(裏のスレッドで書体を読み込んでおく)
+        std::thread::spawn(|| {
+            let t = Instant::now();
+            let r = ui::Ui::warm_up();
+            log(&format!("下ごしらえ: {} {:.0} ms", if r.is_ok() { "できた" } else { "失敗" }, t.elapsed().as_secs_f64() * 1000.0));
+        });
+
+        // 起動した時点ですでにデスクトップが前面なら、見始める
+        if is_desktop(GetForegroundWindow()) {
+            start_polling();
+        }
+
+        if std::env::var("WL_SHOW_ON_START").as_deref() == Ok("1") {
+            // 撮影テスト用: 一覧とアイコンが読み終わるのを少し待ってから出す
+            if let Ok(ms_wait) = std::env::var("WL_SHOW_DELAY").map(|v| v.parse::<u64>().unwrap_or(0)) {
+                let end = Instant::now() + std::time::Duration::from_millis(ms_wait);
+                let mut msg = MSG::default();
+                while Instant::now() < end {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            show_launcher(cursor_pos(), Instant::now());
+        }
+        // 計測用: 表示と非表示を N 回くり返す(2回目以降の速さと、隠した後のメモリを見る)
+        if let Some(n) = std::env::var("WL_TEST_CYCLE").ok().and_then(|v| v.parse::<u32>().ok()) {
+            for _ in 0..n {
+                show_launcher(cursor_pos(), Instant::now());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                hide_launcher(hwnd, "計測");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            log("計測の繰り返しが終わった");
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = UnhookWinEvent(hook);
+    }
+    Ok(())
+}

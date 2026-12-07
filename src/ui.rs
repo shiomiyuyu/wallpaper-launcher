@@ -1,0 +1,1731 @@
+//! 画面を描く(Direct2D + DirectWrite)
+//!
+//! 見本は design\minimal.html。座標はすべて DIP(96dpi 換算の大きさ)で書き、
+//! 描く先に画面の dpi を設定して、実際のピクセルへは Direct2D に直させる。
+//!
+//! 窓は透明(レイヤードウィンドウ)。壁紙は動く壁紙も含めてそのまま透けて見え、
+//! その上に薄い黒と文字・アイコンだけを重ねる。メモリ上の画像に描いて UpdateLayeredWindow で窓に渡す。
+//!
+//! 描いた物の場所は「当たり判定」(Hit)の一覧として返し、クリックやマウスの位置の判定に使う。
+
+use std::ops::Range;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows::core::*;
+
+use crate::apps::Icon;
+
+const FONT: PCWSTR = w!("Segoe UI Variable Display");
+const TEXT_FONT: PCWSTR = w!("Segoe UI Variable Text");
+const ICON_FONT: PCWSTR = w!("Segoe Fluent Icons");
+
+/// 縦の並び(DIP)。見本の CSS の値に合わせる。
+const CLOCK_H: f32 = 128.0;
+const DATE_GAP: f32 = 8.0;
+const DATE_H: f32 = 26.0;
+const SEARCH_TOP: f32 = 30.0;
+const SEARCH_H: f32 = 40.0;
+const SEARCH_BOTTOM: f32 = 34.0;
+const SEARCH_W: f32 = 420.0;
+const TILE_W: f32 = 92.0;
+const TILE_H: f32 = 78.0;
+const TILE_GAP_X: f32 = 8.0;
+const TILE_GAP_Y: f32 = 10.0;
+const TILES_PER_ROW: usize = 8;
+/// アプリを見せる段数の上限(それより多い分はホイールで送る)
+pub const MAX_ROWS: usize = 3;
+pub const ICON: f32 = 48.0;
+const APPS_MIN_H: f32 = 80.0;
+const WEB_TOP: f32 = 26.0;
+const WEB_H: f32 = 24.0;
+const FOOT_TOP: f32 = 34.0;
+const FOOT_H: f32 = 24.0;
+const FOOT_GAP: f32 = 22.0;
+/// 設定画面
+const BOX_W: f32 = 640.0;
+pub const ROW_H: f32 = 44.0;
+pub const ROW_ICON: f32 = 28.0;
+
+pub const POWER_ITEMS: [&str; 5] = ["ロック", "スリープ", "再起動", "シャットダウン", "ランチャーを終了"];
+/// 押す前に確認する電源の項目(再起動・シャットダウン)
+pub fn power_needs_confirm(i: usize) -> bool {
+    i == 2 || i == 3
+}
+
+/// クリックできる物
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
+    App(usize),
+    /// アプリの段を上・下へ送る矢印
+    AppsUp,
+    AppsDown,
+    Web(usize),
+    Gear,
+    Power,
+    PowerItem(usize),
+    /// 設定画面の外(暗くした所)
+    SetOutside,
+    /// 設定画面の中の何もない所
+    SetBox,
+    SetClose,
+    SetTab(usize),
+    SetSearch,
+    Toggle(usize),
+    WebName,
+    WebUrl,
+    WebAdd,
+    WebDel(usize),
+    /// 開いたフォルダーの外(暗くした所)・中の何もない所・名前・中のアプリ
+    FolderOutside,
+    FolderBox,
+    FolderName,
+    FolderApp(usize),
+    /// 開いたフォルダーの「大きさ」切り替え
+    FolderSize,
+    /// 大きいフォルダー(2x2)の中で直接押せるアプリ: (並びの位置, フォルダーの中の何番目)
+    BigApp(usize, usize),
+    /// 色タブ: 自動のスイッチ・何の色を変えるか(0 文字 / 1 幕 / 2 強調)・色の四角・色相の帯・幕の濃さ・色見本・元に戻す
+    ThemeAuto,
+    ThemeTint,
+    ThemeTarget(usize),
+    ThemeSV,
+    ThemeHue,
+    ThemeAlpha,
+    ThemeSwatch(usize),
+    ThemeReset,
+    /// 画面タブ: デスクトップのアイコンを隠す・タスクバーを自動で隠す
+    ShellIcons,
+    ShellTaskbar,
+    /// 画面タブ: パソコンを立ち上げた時に起動する・再起動とシャットダウンの前に確認する
+    ShellAutostart,
+    ShellConfirm,
+}
+
+impl Hit {
+    /// 指の形のカーソルにする物か
+    pub fn clickable(self) -> bool {
+        !matches!(self, Hit::SetOutside | Hit::SetBox | Hit::FolderOutside | Hit::FolderBox)
+    }
+}
+
+/// 文字を入れる欄
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Field {
+    Main,
+    SetSearch,
+    WebName,
+    WebUrl,
+    FolderName,
+}
+
+pub struct Tile<'a> {
+    pub name: &'a str,
+    pub icon: Option<&'a Icon>,
+    pub new: bool,
+    /// フォルダーなら、中のアプリのアイコン(小さいフォルダーは先頭4個、大きいフォルダーは先頭7個)
+    pub minis: Option<Vec<Option<&'a Icon>>>,
+    /// 大きいフォルダー(2x2 の場所を取る)
+    pub big: bool,
+}
+
+/// 開いたフォルダー
+pub struct FolderView<'a> {
+    pub name: &'a str,
+    pub apps: Vec<Tile<'a>>,
+    /// 並べ替えでつかんでいるアプリ(apps の中の位置, マウスの x, y)
+    pub ghost: Option<(usize, f32, f32)>,
+    /// つかんだアプリがフォルダーの外にある(離すとフォルダーから出す)
+    pub out: bool,
+    /// 今の大きさ(2x2 か)
+    pub big: bool,
+}
+
+pub struct WebTile<'a> {
+    pub name: &'a str,
+    pub url: &'a str,
+}
+
+pub struct Row<'a> {
+    pub name: &'a str,
+    pub icon: Option<&'a Icon>,
+    pub new: bool,
+    pub on: bool,
+}
+
+/// 実際に使う色(自動の時は決めた後の色)
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub fg: u32,
+    pub veil: u32,
+    pub veil_alpha: f32,
+    pub accent: u32,
+}
+
+/// 色タブの中身
+pub struct ColorView {
+    pub auto: bool,
+    /// 自動の時に下の画面の色みを取り入れる設定か、と、今取り入れているか
+    pub tint: bool,
+    pub tinted: bool,
+    /// 自動の時、今の下の画面を明るいと判断したか
+    pub bright: bool,
+    /// 何の色を変えているか(0 文字 / 1 幕 / 2 強調)
+    pub target: usize,
+    /// 色選びの位置(色相 0〜360, 鮮やかさ 0〜1, 明るさ 0〜1)
+    pub hsv: (f32, f32, f32),
+}
+
+/// 色見本(すぐ選べる色)
+pub const SWATCHES: [u32; 12] = [
+    0xffffff, 0xd4d4d8, 0x71717a, 0x1c1c22, 0x000000, 0xfde68a, //
+    0xf87171, 0xfb923c, 0x4ade80, 0x60a5fa, 0xa78bfa, 0xf472b6,
+];
+
+pub struct SettingsView<'a> {
+    /// 0 = アプリ, 1 = Web, 2 = 色, 3 = 画面
+    pub tab: usize,
+    pub query: &'a str,
+    pub rows: Vec<Row<'a>>,
+    pub scroll: f32,
+    pub web_name: &'a str,
+    pub web_url: &'a str,
+    pub color: ColorView,
+    /// 画面タブ: (アイコンを隠しているか, タスクバーを自動で隠しているか)。Windows から読んだ今の状態
+    pub screen: ScreenView,
+}
+
+/// 画面タブの中身(アイコン・タスクバー・自動起動は Windows から読んだ今の状態)
+#[derive(Default)]
+pub struct ScreenView {
+    pub autostart: bool,
+    pub icons_hidden: bool,
+    pub autohide: bool,
+    pub power_confirm: bool,
+}
+
+pub struct View<'a> {
+    pub search: &'a str,
+    pub stats: &'a str,
+    pub apps: Vec<Tile<'a>>,
+    /// 縦の位置を決めるのに使う段の数(検索中に時計が上下に動かないよう、ピン留めの並びで固定する)
+    pub layout_rows: usize,
+    /// 画面に出す Web ピン(検索中は絞ったもの)
+    pub webs: Vec<WebTile<'a>>,
+    /// 設定の Web タブに並べる全部
+    pub all_webs: Vec<WebTile<'a>>,
+    /// アプリの場所に出す案内(ピン留めが無い時など)
+    pub hint: Option<&'a str>,
+    pub power_open: bool,
+    /// 確認待ちの電源の項目(もう一度押すと実行)
+    pub power_armed: Option<usize>,
+    pub hover: Option<Hit>,
+    pub focus: Field,
+    pub settings: Option<SettingsView<'a>>,
+    /// 並べ替えでつかんでいるアプリ: (apps の中の位置, マウスの x, y)。その位置は空けて、マウスの所に描く
+    pub ghost: Option<(usize, f32, f32)>,
+    /// アプリの段のスクロール位置(上から何段目から見せるか)
+    pub app_scroll: usize,
+    /// つかんだアプリを重ねて待っている先(離すとフォルダーになる)
+    pub merge: Option<usize>,
+    pub folder: Option<FolderView<'a>>,
+    pub pal: Palette,
+}
+
+pub struct DrawOut {
+    pub ok: bool,
+    pub hits: Vec<(D2D_RECT_F, Hit)>,
+    /// 設定画面で実際に描いた行(アイコンを取りに行く範囲)
+    pub rows_drawn: Range<usize>,
+    /// 設定画面の一覧の見える高さ(スクロールの上限に使う)
+    pub list_h: f32,
+    /// 文字を入れている欄の、文字の終わり(IME の変換窓の位置。DIP)
+    pub caret: (f32, f32),
+    /// アプリの段の数(全部。スクロールの上限に使う)
+    pub app_rows: usize,
+    /// 開いたフォルダーの枠(外で離したらフォルダーから出す判定に使う)
+    pub folder_box: D2D_RECT_F,
+    /// 描いたアプリの場所: (場所全体, 重ねる先の四角, 並びの位置)。並べ替えとフォルダー作りに使う
+    pub tiles: Vec<(D2D_RECT_F, D2D_RECT_F, usize)>,
+    /// 開いたフォルダーの中のアプリの場所(同じ形)
+    pub folder_tiles: Vec<(D2D_RECT_F, D2D_RECT_F, usize)>,
+    /// 色タブの、色の四角・色相の帯・濃さの帯(ドラッグで色を決めるのに使う)
+    pub pick: [D2D_RECT_F; 3],
+}
+
+/// 大きいフォルダーの箱の一辺(DIP)
+const BIG_BOX: f32 = 128.0;
+
+/// 並べ方: 1個分か 2x2(大きいフォルダー)を、左上から順に、入る一番手前の空きへ詰める。
+/// 戻り値: 各アイテムの(段, 列)、段の数、使った列の数
+pub fn pack(big: &[bool]) -> (Vec<(usize, usize)>, usize, usize) {
+    let mut grid: Vec<[bool; TILES_PER_ROW]> = Vec::new();
+    let mut pos = Vec::with_capacity(big.len());
+    let (mut rows, mut cols) = (0, 0);
+    for &b in big {
+        let span = if b { 2 } else { 1 };
+        let mut r = 0;
+        'find: loop {
+            while grid.len() < r + span {
+                grid.push([false; TILES_PER_ROW]);
+            }
+            for c in 0..=TILES_PER_ROW - span {
+                if (0..span).all(|dr| (0..span).all(|dc| !grid[r + dr][c + dc])) {
+                    for dr in 0..span {
+                        for dc in 0..span {
+                            grid[r + dr][c + dc] = true;
+                        }
+                    }
+                    pos.push((r, c));
+                    rows = rows.max(r + span);
+                    cols = cols.max(c + span);
+                    break 'find;
+                }
+            }
+            r += 1;
+        }
+    }
+    (pos, rows, cols)
+}
+
+fn intersect(a: &D2D_RECT_F, b: &D2D_RECT_F) -> D2D_RECT_F {
+    rect(a.left.max(b.left), a.top.max(b.top), a.right.min(b.right), a.bottom.min(b.bottom))
+}
+
+/// 描く先のメモリ上の画像(透明度つき)と、それを渡す窓
+struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    hwnd: HWND,
+    origin: POINT,
+    size: SIZE,
+    /// 描いた画像の画素(B, G, R, A。乗算済みアルファ)
+    bits: *const u8,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+struct Formats {
+    clock: IDWriteTextFormat,
+    date: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    search: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
+    icon_small: IDWriteTextFormat,
+    label: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
+    web: IDWriteTextFormat,
+    tag: IDWriteTextFormat,
+    initial: IDWriteTextFormat,
+    title: IDWriteTextFormat,
+    tab: IDWriteTextFormat,
+    row: IDWriteTextFormat,
+    hint: IDWriteTextFormat,
+    url: IDWriteTextFormat,
+    folder: IDWriteTextFormat,
+}
+
+pub struct Ui {
+    d2d: ID2D1Factory,
+    dw: IDWriteFactory,
+    f: Formats,
+    rt: Option<ID2D1RenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    surface: Option<Surface>,
+    /// 画面の大きさ(DIP)
+    size: (f32, f32),
+    dpi: f32,
+    pal: Palette,
+    /// 開く時の動き: 窓全体の濃さ(0〜255)と、下へずらす量(ピクセル)
+    fade: u8,
+    shift: i32,
+}
+
+type Color = D2D1_COLOR_F;
+
+fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+/// 0xRRGGBB から色を作る
+fn hex(v: u32, a: f32) -> Color {
+    color(((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0, a)
+}
+
+fn white(a: f32) -> Color {
+    color(1.0, 1.0, 1.0, a)
+}
+
+/// 明るさ(0〜1。人の目の感じ方に近い重み)
+pub fn luma(v: u32) -> f32 {
+    let c = hex(v, 1.0);
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+/// その色の上に載せる文字の色(明るい色なら黒、暗い色なら白)
+fn on_color(v: u32) -> Color {
+    if luma(v) > 0.6 { hex(0x111114, 1.0) } else { white(1.0) }
+}
+
+/// 色相(0〜360)・鮮やかさ・明るさ(0〜1)→ 0xRRGGBB
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> u32 {
+    let h = (h.rem_euclid(360.0)) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let to = |f: f32| ((f + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (to(r) << 16) | (to(g) << 8) | to(b)
+}
+
+/// 0xRRGGBB → (色相, 鮮やかさ, 明るさ)
+pub fn rgb_to_hsv(v: u32) -> (f32, f32, f32) {
+    let c = hex(v, 1.0);
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == c.r {
+        60.0 * ((c.g - c.b) / d).rem_euclid(6.0)
+    } else if max == c.g {
+        60.0 * ((c.b - c.r) / d + 2.0)
+    } else {
+        60.0 * ((c.r - c.g) / d + 4.0)
+    };
+    (h, if max == 0.0 { 0.0 } else { d / max }, max)
+}
+
+/// ランチャーの下に見えている画面(開く直前)を読んだ結果
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Under {
+    /// 平均の明るさ(0〜1)
+    pub luma: f32,
+    /// 平均の色(0xRRGGBB)
+    pub avg: u32,
+    /// 一番多い色み(色相 0〜360)。ほぼ白黒の画面なら None
+    pub hue: Option<f32>,
+}
+
+/// 画面の真ん中あたり(ランチャーの文字が載る所)を読む。
+/// 開く直前の画面を 48×27 に縮めて撮り、平均の明るさ・平均の色・一番多い色みを出す(ほぼ一瞬)
+pub fn read_under(rc: RECT) -> Under {
+    const W: i32 = 48;
+    const H: i32 = 27;
+    let mut px_copy: Vec<u8> = Vec::new();
+    unsafe {
+        let screen = GetDC(HWND::default());
+        let dc = CreateCompatibleDC(screen);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: W,
+                biHeight: -H,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        if let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(dc, bmp);
+            // HALFTONE: 縮める時に周りの色を混ぜる(平均に近くなる)
+            SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None);
+            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+            let _ = StretchBlt(dc, 0, 0, W, H, screen, rc.left + w / 5, rc.top + h / 10, w * 3 / 5, h * 8 / 10, SRCCOPY);
+            px_copy = std::slice::from_raw_parts(bits as *const u8, (W * H * 4) as usize).to_vec();
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp);
+        }
+        let _ = DeleteDC(dc);
+        ReleaseDC(HWND::default(), screen);
+    }
+    analyze(&px_copy)
+}
+
+/// 画素(B, G, R, 未使用 の並び)から、明るさ・平均の色・一番多い色みを出す
+fn analyze(px: &[u8]) -> Under {
+    let n = (px.len() / 4).max(1) as f32;
+    let (mut r, mut g, mut b, mut l) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    // 色相を 15 度ずつ 24 の箱に分け、鮮やかで明るい画素ほど重く数える
+    let mut bins = [0.0f32; 24];
+    let mut colorful = 0.0;
+    for p in px.chunks_exact(4) {
+        let (pb, pg, pr) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
+        r += pr;
+        g += pg;
+        b += pb;
+        l += 0.2126 * pr + 0.7152 * pg + 0.0722 * pb;
+        let v = ((p[2] as u32) << 16) | ((p[1] as u32) << 8) | p[0] as u32;
+        let (h, sat, val) = rgb_to_hsv(v);
+        if sat > 0.25 && val > 0.25 {
+            let wgt = sat * val;
+            bins[(h / 15.0) as usize % 24] += wgt;
+            colorful += wgt;
+        }
+    }
+    let to = |f: f32| ((f / n).clamp(0.0, 1.0) * 255.0).round() as u32;
+    let avg = (to(r) << 16) | (to(g) << 8) | to(b);
+    // 色のある所が少なすぎる(白黒・灰色の画面)なら色みは無し
+    let hue = if colorful < n * 0.04 {
+        None
+    } else {
+        let top = (0..24).max_by(|&a, &b| bins[a].total_cmp(&bins[b])).unwrap_or(0);
+        // 一番多い箱と両隣の、重みつきの平均(角度なので円の上で平均する)
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        for d in [23, 0, 1] {
+            let k = (top + d) % 24;
+            let ang = ((k as f32 + 0.5) * 15.0).to_radians();
+            x += bins[k] * ang.cos();
+            y += bins[k] * ang.sin();
+        }
+        Some(y.atan2(x).to_degrees().rem_euclid(360.0))
+    };
+    Under { luma: l / n, avg, hue }
+}
+
+/// 色の「重なった明るさ」(sRGB を直線に直した、読みやすさの計算用の値)
+fn rel_luminance(v: u32) -> f32 {
+    let c = hex(v, 1.0);
+    let lin = |x: f32| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// 2つの色の見分けやすさ(1〜21。文字は 4.5 以上が読みやすい目安。Web の WCAG と同じ計算)
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (la, lb) = (rel_luminance(a), rel_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// 2色を混ぜる(t = 0 で a、1 で b)
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let (ca, cb) = (hex(a, 1.0), hex(b, 1.0));
+    let m = |x: f32, y: f32| ((x + (y - x) * t).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (m(ca.r, cb.r) << 16) | (m(ca.g, cb.g) << 8) | m(ca.b, cb.b)
+}
+
+/// 下の画面の色みから、読みやすい文字の色と強調の色を選ぶ。
+/// bg: 文字の後ろの色(下の画面の平均に幕を重ねた色)、dark: 暗い文字にするか。
+/// 文字は bg との見分けやすさ 4.5 以上、強調は 3 以上になる中で、一番色みの強いものを選ぶ
+pub fn tint_colors(hue: f32, bg: u32, dark: bool) -> (u32, u32) {
+    let pick = |sats: &[f32], vals: &[f32], need: f32, fallback: u32| -> u32 {
+        for &s in sats {
+            for &v in vals {
+                let c = hsv_to_rgb(hue, s, v);
+                if contrast(c, bg) >= need {
+                    return c;
+                }
+            }
+        }
+        fallback
+    };
+    let light_v = [1.0, 0.95, 0.9];
+    let dark_v = [0.32, 0.26, 0.2, 0.14, 0.08];
+    if dark {
+        let text = pick(&[0.6, 0.45, 0.3, 0.15], &dark_v, 4.5, 0x1c1c22);
+        let accent = pick(&[0.75, 0.6], &[0.6, 0.5, 0.4, 0.3], 3.0, 0x2563eb);
+        (text, accent)
+    } else {
+        let text = pick(&[0.22, 0.15, 0.08, 0.0], &light_v, 4.5, 0xffffff);
+        let accent = pick(&[0.55, 0.45], &[1.0, 0.95], 3.0, 0x60a5fa);
+        (text, accent)
+    }
+}
+
+fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: l, top: t, right: r, bottom: b }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+pub fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// Web ピンの丸の色(名前から決める。見本の色)
+fn web_color(name: &str) -> Color {
+    const PALETTE: [u32; 8] = [0xff0033, 0x9146ff, 0x1fa463, 0x2563eb, 0xea7600, 0x0ea5e9, 0xdb2777, 0x64748b];
+    let h = name.chars().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
+    hex(PALETTE[h as usize % PALETTE.len()], 1.0)
+}
+
+fn initial(name: &str) -> String {
+    name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
+}
+
+impl Ui {
+    pub fn new() -> Result<Ui> {
+        unsafe {
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            // center: 横を中央にそろえるか、v: 縦も中央にそろえるか、trim: はみ出したら「…」にするか
+            let fmt = |font: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32, center: bool, v: bool, trim: bool| -> Result<IDWriteTextFormat> {
+                let f = dw.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ja-jp"))?;
+                if center {
+                    f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                }
+                if v {
+                    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                }
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                if trim {
+                    let sign = dw.CreateEllipsisTrimmingSign(&f)?;
+                    let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                    f.SetTrimming(&t, &sign)?;
+                }
+                Ok(f)
+            };
+            use DWRITE_FONT_WEIGHT_BOLD as BOLD;
+            use DWRITE_FONT_WEIGHT_MEDIUM as MEDIUM;
+            use DWRITE_FONT_WEIGHT_SEMI_BOLD as SEMI;
+            use DWRITE_FONT_WEIGHT_NORMAL as NORMAL;
+            let f = Formats {
+                clock: fmt(FONT, DWRITE_FONT_WEIGHT_EXTRA_LIGHT, 128.0, true, false, false)?,
+                // 時計以外は、壁紙の上でも読めるよう大きめ・太め(ユーザー指摘「小さすぎ・細すぎ」で上げた)
+                date: fmt(FONT, MEDIUM, 19.0, true, false, false)?,
+                small: fmt(TEXT_FONT, MEDIUM, 14.0, false, true, false)?,
+                search: fmt(TEXT_FONT, MEDIUM, 17.0, false, true, false)?,
+                icon: fmt(ICON_FONT, NORMAL, 17.0, true, true, false)?,
+                icon_small: fmt(ICON_FONT, NORMAL, 16.0, true, true, false)?,
+                label: fmt(TEXT_FONT, MEDIUM, 14.0, true, true, true)?,
+                badge: fmt(TEXT_FONT, BOLD, 10.0, true, true, false)?,
+                web: fmt(TEXT_FONT, MEDIUM, 15.0, false, true, false)?,
+                tag: fmt(TEXT_FONT, SEMI, 12.5, false, true, false)?,
+                initial: fmt(TEXT_FONT, BOLD, 11.0, true, true, false)?,
+                title: fmt(TEXT_FONT, SEMI, 18.0, false, true, false)?,
+                tab: fmt(TEXT_FONT, MEDIUM, 14.0, true, true, false)?,
+                row: fmt(TEXT_FONT, MEDIUM, 15.0, false, true, true)?,
+                hint: fmt(TEXT_FONT, NORMAL, 13.0, false, true, false)?,
+                url: fmt(TEXT_FONT, NORMAL, 13.0, false, true, true)?,
+                folder: fmt(TEXT_FONT, SEMI, 19.0, true, true, true)?,
+            };
+            let pal = Palette { fg: 0xffffff, veil: 0, veil_alpha: 0.12, accent: 0x60a5fa };
+            Ok(Ui { d2d, dw, f, rt: None, brush: None, surface: None, size: (0.0, 0.0), dpi: 96.0, pal, fade: 255, shift: 0 })
+        }
+    }
+
+    /// 表示の準備: 画面と同じ大きさの透明な画像を作り、そこへ描けるようにする
+    pub fn prepare(&mut self, hwnd: HWND, origin: POINT, px_w: u32, px_h: u32, dpi: f32) -> Result<()> {
+        self.release();
+        unsafe {
+            let screen = GetDC(HWND::default());
+            let dc = CreateCompatibleDC(screen);
+            ReleaseDC(HWND::default(), screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: px_w as i32,
+                    biHeight: -(px_h as i32), // 上から下の並び
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bmp = match CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = DeleteDC(dc);
+                    return Err(e);
+                }
+            };
+            let old = SelectObject(dc, bmp);
+            // ここから先で失敗しても、Surface の Drop で片付く
+            self.surface = Some(Surface { dc, bmp, old, hwnd, origin, size: SIZE { cx: px_w as i32, cy: px_h as i32 }, bits: bits as *const u8 });
+
+            // 透明度つきで描くため、ソフトウェア描画 + 乗算済みアルファ
+            // (GPU 描画は隠した後も 80 MB ほどメモリが残ったため使わない)
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let dcrt = self.d2d.CreateDCRenderTarget(&props)?;
+            dcrt.BindDC(dc, &RECT { left: 0, top: 0, right: px_w as i32, bottom: px_h as i32 })?;
+            let rt: ID2D1RenderTarget = dcrt.cast()?;
+            // 透明な所へ描く文字は ClearType(色にじみ方式)が使えないので、白黒の滑らかさにする
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            self.brush = Some(rt.CreateSolidColorBrush(&white(1.0), None)?);
+            self.rt = Some(rt);
+            self.dpi = dpi;
+            self.size = (px_w as f32 * 96.0 / dpi, px_h as f32 * 96.0 / dpi);
+        }
+        Ok(())
+    }
+
+    /// 立ち上げ直後の1回目の表示が重い(実測 408ms、普段は 13ms)のを避けるための下ごしらえ。
+    /// 小さな見えない画像に、使う書体すべてで日本語・数字・記号を1回描いて捨てる。
+    /// 書体ファイルの読み込みと文字の形の用意が Windows 側に残るので、次に本番で描く時に速くなる。
+    /// 描く部品はここで捨てる(常駐中のメモリは増やさない)。別のスレッドで呼んでよい
+    pub fn warm_up() -> Result<()> {
+        let mut ui = Ui::new()?;
+        ui.prepare(HWND::default(), POINT::default(), 640, 360, 96.0)?;
+        let sample = "12月7日(日) 21:05 検索 アプリ設定 色 画面 ABCabc 0123456789 … ・「」()";
+        let f = &ui.f;
+        let all = [
+            &f.clock, &f.date, &f.small, &f.search, &f.label, &f.badge, &f.web, &f.tag, &f.initial, &f.title, &f.tab, &f.row, &f.hint,
+            &f.url, &f.folder,
+        ];
+        let (rt, _) = ui.rt();
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        }
+        for fmt in all {
+            ui.plain(sample, fmt, rect(0.0, 0.0, 640.0, 360.0), white(1.0));
+        }
+        // 記号の書体(検索・歯車・電源などの絵)
+        let icons: String = ['\u{E721}', '\u{E713}', '\u{E7E8}', '\u{E711}', '\u{E76B}', '\u{E76C}'].iter().collect();
+        ui.plain(&icons, &ui.f.icon, rect(0.0, 0.0, 640.0, 360.0), white(1.0));
+        ui.plain(&icons, &ui.f.icon_small, rect(0.0, 0.0, 640.0, 360.0), white(1.0));
+        unsafe {
+            let _ = ui.rt().0.EndDraw(None, None);
+        }
+        ui.release();
+        Ok(())
+    }
+
+    /// 開いている間に下の画面を読む。画面にはランチャー自身も写っているので、
+    /// 写った色から「自分が描いた分」を差し引いて下の色を戻す(写った色 = 描いた色 + (1 - 描いた濃さ) × 下の色)。
+    /// 自分がほぼ塗りつぶしている所(文字・箱)は戻せないので使わない。使える所が少なすぎる時は None
+    pub fn read_under_live(&self) -> Option<Under> {
+        const GX: i32 = 96;
+        const GY: i32 = 54;
+        let sf = self.surface.as_ref()?;
+        let (w, h) = (sf.size.cx, sf.size.cy);
+        // read_under と同じ範囲(横 20〜80%、縦 10〜90%)
+        let (x0, y0, rw, rh) = (w / 5, h / 10, w * 3 / 5, h * 8 / 10);
+        let mut cap: Vec<u8> = Vec::new();
+        unsafe {
+            let screen = GetDC(HWND::default());
+            let dc = CreateCompatibleDC(screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: rw,
+                    biHeight: -rh,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            if let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                let old = SelectObject(dc, bmp);
+                // 縮めずにそのまま写す(自分の画像と同じ場所の画素どうしで差し引くため)
+                if BitBlt(dc, 0, 0, rw, rh, screen, sf.origin.x + x0, sf.origin.y + y0, SRCCOPY).is_ok() {
+                    cap = std::slice::from_raw_parts(bits as *const u8, (rw * rh * 4) as usize).to_vec();
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(bmp);
+            }
+            let _ = DeleteDC(dc);
+            ReleaseDC(HWND::default(), screen);
+        }
+        if cap.is_empty() || sf.bits.is_null() {
+            return None;
+        }
+        let ours = unsafe { std::slice::from_raw_parts(sf.bits, (w * h * 4) as usize) };
+        let mut px = Vec::with_capacity((GX * GY * 4) as usize);
+        for j in 0..GY {
+            for i in 0..GX {
+                let (sx, sy) = (i * rw / GX + rw / (2 * GX), j * rh / GY + rh / (2 * GY));
+                let c = &cap[((sy * rw + sx) * 4) as usize..][..4];
+                let o = &ours[(((y0 + sy) * w + x0 + sx) * 4) as usize..][..4];
+                let a = o[3] as f32 / 255.0;
+                if a > 0.6 {
+                    continue;
+                }
+                for k in 0..3 {
+                    px.push(((c[k] as f32 - o[k] as f32) / (1.0 - a)).round().clamp(0.0, 255.0) as u8);
+                }
+                px.push(0);
+            }
+        }
+        if px.len() / 4 < (GX * GY / 5) as usize {
+            return None;
+        }
+        Some(analyze(&px))
+    }
+
+    /// 隠した時に呼ぶ。画像と描く先を手放してメモリを返す
+    pub fn release(&mut self) {
+        self.brush = None;
+        self.rt = None;
+        self.surface = None;
+    }
+
+    pub fn dpi(&self) -> f32 {
+        self.dpi
+    }
+
+    /// 文字の色(設定の「文字」)
+    fn fg(&self, a: f32) -> Color {
+        hex(self.pal.fg, a)
+    }
+
+    /// 文字の影(文字が明るければ黒、暗ければ白)
+    fn sh(&self, a: f32) -> Color {
+        if luma(self.pal.fg) >= 0.5 { color(0.0, 0.0, 0.0, a) } else { color(1.0, 1.0, 1.0, a) }
+    }
+
+    /// 設定画面・フォルダーの箱の色(文字が明るければ暗い箱、暗ければ明るい箱)
+    fn panel(&self, a: f32) -> Color {
+        if luma(self.pal.fg) >= 0.5 { color(0.078, 0.086, 0.125, a) } else { color(0.965, 0.965, 0.975, a) }
+    }
+
+    fn acc(&self, a: f32) -> Color {
+        hex(self.pal.accent, a)
+    }
+
+    /// 線形のグラデーションで四角を塗る(stops: (位置 0〜1, 色))
+    fn fill_gradient(&self, r: D2D_RECT_F, from: (f32, f32), to: (f32, f32), stops: &[(f32, Color)]) {
+        let rt = self.rt().0;
+        let st: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|&(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
+        unsafe {
+            let Ok(coll) = rt.CreateGradientStopCollection(&st, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: from.0, y: from.1 },
+                endPoint: D2D_POINT_2F { x: to.0, y: to.1 },
+            };
+            if let Ok(b) = rt.CreateLinearGradientBrush(&props, None, &coll) {
+                rt.FillRectangle(&r, &b);
+            }
+        }
+    }
+
+    fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, c: Color) {
+        let (rt, brush) = self.rt();
+        unsafe {
+            brush.SetColor(&c);
+            rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r }, brush, width, None);
+        }
+    }
+
+    /// 文字の幅を測る(DIP)
+    fn measure(&self, s: &str, f: &IDWriteTextFormat) -> f32 {
+        unsafe {
+            let w = wide(s);
+            match self.dw.CreateTextLayout(&w, f, 10000.0, 1000.0) {
+                Ok(layout) => {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut m).is_ok() { m.widthIncludingTrailingWhitespace } else { 0.0 }
+                }
+                Err(_) => 0.0,
+            }
+        }
+    }
+
+    fn rt(&self) -> (&ID2D1RenderTarget, &ID2D1SolidColorBrush) {
+        (self.rt.as_ref().unwrap(), self.brush.as_ref().unwrap())
+    }
+
+    /// 文字を描く(影なし)
+    fn plain(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, c: Color) {
+        let (rt, brush) = self.rt();
+        let w = wide(s);
+        unsafe {
+            brush.SetColor(&c);
+            rt.DrawText(&w, f, &r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    /// 壁紙の上の文字。見本の text-shadow の代わりに、下へずらした薄い黒を先に描く
+    fn text(&self, s: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, a: f32) {
+        self.plain(s, f, rect(r.left, r.top + 2.0, r.right, r.bottom + 2.0), self.sh(0.35 * a));
+        self.plain(s, f, r, self.fg(a));
+    }
+
+    fn fill(&self, r: D2D_RECT_F, c: Color) {
+        let (rt, brush) = self.rt();
+        unsafe {
+            brush.SetColor(&c);
+            rt.FillRectangle(&r, brush);
+        }
+    }
+
+    fn fill_round(&self, r: D2D_RECT_F, radius: f32, c: Color) {
+        let (rt, brush) = self.rt();
+        unsafe {
+            brush.SetColor(&c);
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, brush);
+        }
+    }
+
+    fn stroke_round(&self, r: D2D_RECT_F, radius: f32, c: Color) {
+        let (rt, brush) = self.rt();
+        unsafe {
+            brush.SetColor(&c);
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, brush, 1.0, None);
+        }
+    }
+
+    fn circle(&self, cx: f32, cy: f32, r: f32, c: Color) {
+        let (rt, brush) = self.rt();
+        unsafe {
+            brush.SetColor(&c);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r }, brush);
+        }
+    }
+
+    fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, c: Color) {
+        let (rt, brush) = self.rt();
+        unsafe {
+            brush.SetColor(&c);
+            rt.DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y1 }, brush, width, None);
+        }
+    }
+
+    fn clip(&self, r: D2D_RECT_F) {
+        unsafe { self.rt().0.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) };
+    }
+
+    fn unclip(&self) {
+        unsafe { self.rt().0.PopAxisAlignedClip() };
+    }
+
+    /// アイコンを描く。まだ無ければ名前の頭文字の四角で代わりにする
+    fn icon(&self, icon: Option<&Icon>, name: &str, r: D2D_RECT_F) {
+        let rt = self.rt().0;
+        if let Some(ic) = icon {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bmp = unsafe { rt.CreateBitmap(D2D_SIZE_U { width: ic.w, height: ic.h }, Some(ic.px.as_ptr() as _), ic.w * 4, &props) };
+            if let Ok(bmp) = bmp {
+                unsafe { rt.DrawBitmap(&bmp, Some(&r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+                return;
+            }
+        }
+        let size = r.right - r.left;
+        self.fill_round(r, size * 0.25, self.fg(0.16));
+        self.plain(&initial(name), &self.f.initial, r, self.fg(0.9));
+    }
+
+    /// アプリ1個(アイコン・名前・NEW 印)。x, y はタイルの左上
+    fn tile(&self, tile: &Tile, tx: f32, ty: f32) {
+        let ix = tx + (TILE_W - ICON) / 2.0;
+        if let Some(minis) = &tile.minis {
+            // フォルダー: 薄い四角の中に、中のアプリを 2x2 で小さく
+            self.fill_round(rect(ix, ty, ix + ICON, ty + ICON), 12.0, self.fg(0.22));
+            self.stroke_round(rect(ix, ty, ix + ICON, ty + ICON), 12.0, self.fg(0.25));
+            const PAD: f32 = 5.0;
+            let m = (ICON - PAD * 3.0) / 2.0;
+            for (k, ic) in minis.iter().take(4).enumerate() {
+                let mx = ix + PAD + (k % 2) as f32 * (m + PAD);
+                let my = ty + PAD + (k / 2) as f32 * (m + PAD);
+                self.icon(*ic, "", rect(mx, my, mx + m, my + m));
+            }
+        } else {
+            self.icon(tile.icon, tile.name, rect(ix, ty, ix + ICON, ty + ICON));
+        }
+        self.text(tile.name, &self.f.label, rect(tx, ty + ICON + 6.0, tx + TILE_W, ty + TILE_H), 1.0);
+        if tile.new {
+            let bw = self.measure("NEW", &self.f.badge) + 10.0;
+            let br = rect(tx + TILE_W - 14.0 - bw, ty - 4.0, tx + TILE_W - 14.0, ty + 9.0);
+            self.fill_round(br, 6.5, self.acc(1.0));
+            self.plain("NEW", &self.f.badge, br, on_color(self.pal.accent));
+        }
+    }
+
+    /// 大きいフォルダー(2x2)。箱を4つに分け、3つは中のアプリを直接押せるように大きく、
+    /// 右下は残りを小さく並べる(押すと開く)。中が4個ちょうどなら右下も直接押せる。
+    /// 直接押せる所の四角と、フォルダーの中の何番目かを返す
+    fn big_tile(&self, tile: &Tile, b: D2D_RECT_F, idx: usize, v: &View, cw: f32, tx: f32) -> Vec<(D2D_RECT_F, usize)> {
+        let mut subs = Vec::new();
+        self.fill_round(b, 22.0, self.fg(0.22));
+        self.stroke_round(b, 22.0, self.fg(0.25));
+        let minis = tile.minis.as_deref().unwrap_or(&[]);
+        let n = minis.len();
+        let q = BIG_BOX / 2.0;
+        for k in 0..4 {
+            let qr = rect(b.left + (k % 2) as f32 * q, b.top + (k / 2) as f32 * q, b.left + (k % 2 + 1) as f32 * q, b.top + (k / 2 + 1) as f32 * q);
+            if k < 3 || n == 4 {
+                let Some(ic) = minis.get(k) else { continue };
+                if v.hover == Some(Hit::BigApp(idx, k)) {
+                    self.fill_round(rect(qr.left + 4.0, qr.top + 4.0, qr.right - 4.0, qr.bottom - 4.0), 14.0, self.fg(0.14));
+                }
+                const S: f32 = 42.0;
+                let (cx, cy) = ((qr.left + qr.right) / 2.0, (qr.top + qr.bottom) / 2.0);
+                self.icon(*ic, "", rect(cx - S / 2.0, cy - S / 2.0, cx + S / 2.0, cy + S / 2.0));
+                subs.push((qr, k));
+            } else {
+                // 残り(4個目から)を 2x2 で小さく
+                const P: f32 = 9.0;
+                let m = (q - P * 3.0) / 2.0;
+                for (j, ic) in minis.iter().skip(3).take(4).enumerate() {
+                    let mx = qr.left + P + (j % 2) as f32 * (m + P);
+                    let my = qr.top + P + (j / 2) as f32 * (m + P);
+                    self.icon(*ic, "", rect(mx, my, mx + m, my + m));
+                }
+            }
+        }
+        self.text(tile.name, &self.f.label, rect(tx, b.bottom + 6.0, tx + cw, b.bottom + 25.0), 1.0);
+        if tile.new {
+            let bw = self.measure("NEW", &self.f.badge) + 10.0;
+            let br = rect(b.right - 6.0 - bw, b.top - 4.0, b.right - 6.0, b.top + 9.0);
+            self.fill_round(br, 6.5, self.acc(1.0));
+            self.plain("NEW", &self.f.badge, br, on_color(self.pal.accent));
+        }
+        subs
+    }
+
+    /// 文字を入れる欄の中身。長い時は終わりが見えるように左へずらす。文字の終わりの位置を返す
+    fn input(&self, s: &str, placeholder: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, focused: bool, shadow: bool) -> (f32, f32) {
+        let avail = r.right - r.left - 2.0;
+        if s.is_empty() {
+            if shadow {
+                self.text(placeholder, f, r, 0.75);
+            } else {
+                self.plain(placeholder, f, r, self.fg(0.45));
+            }
+            if focused {
+                self.line(r.left, r.top + 4.0, r.left, r.bottom - 4.0, 1.0, self.fg(0.8));
+            }
+            return (r.left, r.top);
+        }
+        let tw = self.measure(s, f);
+        let shift = (tw - avail).max(0.0);
+        self.clip(r);
+        let tr = rect(r.left - shift, r.top, r.left - shift + tw + 4.0, r.bottom);
+        if shadow {
+            self.text(s, f, tr, 1.0);
+        } else {
+            self.plain(s, f, tr, self.fg(0.95));
+        }
+        self.unclip();
+        let cx = r.left - shift + tw + 1.0;
+        if focused {
+            self.line(cx, r.top + 4.0, cx, r.bottom - 4.0, 1.0, self.fg(0.9));
+        }
+        (cx, r.top)
+    }
+
+    /// 全部描く
+    pub fn draw(&mut self, v: &View) -> DrawOut {
+        let mut out = DrawOut {
+            ok: true,
+            hits: Vec::new(),
+            rows_drawn: 0..0,
+            list_h: 0.0,
+            caret: (0.0, 0.0),
+            app_rows: 0,
+            folder_box: rect(0.0, 0.0, 0.0, 0.0),
+            tiles: Vec::new(),
+            folder_tiles: Vec::new(),
+            pick: [rect(0.0, 0.0, 0.0, 0.0); 3],
+        };
+        self.pal = v.pal;
+        let Some(rt) = self.rt.clone() else { return out };
+        let (w, h) = self.size;
+        let hov = |hit: Hit| v.hover == Some(hit);
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+        }
+        // 薄く暗くして文字を読みやすくする(見本の rgba(0,0,0,.12))。
+        // 完全に透明な所はクリックが下の壁紙へ抜けてしまうので、この薄い黒は消さない
+        // 幕の色と濃さは ⚙ の「色」で変えられる。濃さ 0 でも少しは残す
+        let veil = hex(v.pal.veil, v.pal.veil_alpha.max(0.02));
+        self.fill(rect(0.0, 0.0, w, h), veil);
+
+        // アプリの場所の高さ。見せるのは MAX_ROWS 段まで(それより多い分はスクロール)
+        let apps_h = |rows: usize| {
+            let r = rows.min(MAX_ROWS);
+            if r == 0 { APPS_MIN_H } else { (r as f32 * TILE_H + (r - 1) as f32 * TILE_GAP_Y).max(APPS_MIN_H) }
+        };
+        let web_h = if v.webs.is_empty() && v.all_webs.is_empty() { 0.0 } else { WEB_TOP + WEB_H };
+        let total = CLOCK_H + DATE_GAP + DATE_H + SEARCH_TOP + SEARCH_H + SEARCH_BOTTOM + apps_h(v.layout_rows) + web_h + FOOT_TOP + FOOT_H;
+        let mut y = ((h - total) / 2.0).max(0.0);
+
+        // 時計と日付
+        let t = unsafe { GetLocalTime() };
+        let clock = format!("{}:{:02}", t.wHour, t.wMinute);
+        // 見本は行の高さ = 文字の大きさ。DirectWrite は上に余白が付くので少し上げる
+        self.text(&clock, &self.f.clock, rect(0.0, y - 22.0, w, y + CLOCK_H + 20.0), 1.0);
+        y += CLOCK_H + DATE_GAP;
+        const WD: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
+        let date = format!("{}月{}日({})", t.wMonth, t.wDay, WD[t.wDayOfWeek as usize % 7]);
+        self.text(&date, &self.f.date, rect(0.0, y, w, y + DATE_H), 0.95);
+        y += DATE_H + SEARCH_TOP;
+
+        // 検索欄(下線だけ)
+        let sx = (w - SEARCH_W) / 2.0;
+        self.line(sx, y + SEARCH_H - 0.5, sx + SEARCH_W, y + SEARCH_H - 0.5, 1.0, self.fg(0.55));
+        let ty = y + 6.0;
+        self.text("\u{E721}", &self.f.icon, rect(sx, ty, sx + 24.0, ty + 24.0), 0.9);
+        let caret = self.input(v.search, "検索", &self.f.search, rect(sx + 30.0, ty, sx + SEARCH_W, ty + 24.0), v.focus == Field::Main, true);
+        if v.focus == Field::Main {
+            out.caret = caret;
+        }
+        y += SEARCH_H + SEARCH_BOTTOM;
+
+        // アプリ(8個ずつの行で、行ごとに中央そろえ)
+        let apps_top = y;
+        if let Some(hint) = v.hint {
+            let hw = self.measure(hint, &self.f.web) + 4.0;
+            self.text(hint, &self.f.web, rect((w - hw) / 2.0, y, (w + hw) / 2.0, y + APPS_MIN_H / 2.0), 0.9);
+        }
+        // 左上から詰めて並べ、使った列の幅で中央にそろえる
+        let bigs: Vec<bool> = v.apps.iter().map(|t| t.big).collect();
+        let (pos, rows, cols) = pack(&bigs);
+        out.app_rows = rows;
+        let first_row = v.app_scroll.min(rows.saturating_sub(MAX_ROWS));
+        let grid_w = cols as f32 * TILE_W + cols.saturating_sub(1) as f32 * TILE_GAP_X;
+        let gx0 = (w - grid_w) / 2.0;
+        // 見せる段の外へはみ出す所(大きいフォルダーの半分など)は切る
+        let area = rect(0.0, apps_top - 12.0, w, apps_top + apps_h(rows) + 2.0);
+        self.clip(area);
+        for (idx, tile) in v.apps.iter().enumerate() {
+            let (r, c) = pos[idx];
+            let span = if tile.big { 2 } else { 1 };
+            if r + span <= first_row || r >= first_row + MAX_ROWS {
+                continue;
+            }
+            let tx = gx0 + c as f32 * (TILE_W + TILE_GAP_X);
+            let ry = apps_top + (r as f32 - first_row as f32) * (TILE_H + TILE_GAP_Y);
+            let cw = span as f32 * TILE_W + (span - 1) as f32 * TILE_GAP_X;
+            let ch = span as f32 * TILE_H + (span - 1) as f32 * TILE_GAP_Y;
+            let cell = rect(tx, ry - 6.0, tx + cw, ry + ch);
+            let drop = if tile.big {
+                let bx = tx + (cw - BIG_BOX) / 2.0;
+                rect(bx, ry, bx + BIG_BOX, ry + BIG_BOX)
+            } else {
+                let ix = tx + (TILE_W - ICON) / 2.0;
+                rect(ix, ry, ix + ICON, ry + ICON)
+            };
+            let mut subs = Vec::new();
+            if v.ghost.is_some_and(|g| g.0 == idx) {
+                // つかんでいるアプリの行き先: 薄い枠だけ描いて空けておく
+                let radius = if tile.big { 22.0 } else { 12.0 };
+                self.fill_round(drop, radius, self.fg(0.10));
+                self.stroke_round(drop, radius, self.fg(0.35));
+            } else {
+                if v.merge == Some(idx) {
+                    // 重ねて待っている先: 一回り大きい薄い四角(離すとフォルダーになる印)
+                    let d = rect(drop.left - 8.0, drop.top - 8.0, drop.right + 8.0, drop.bottom + 8.0);
+                    self.fill_round(d, 16.0, self.fg(0.30));
+                }
+                if tile.big {
+                    subs = self.big_tile(tile, drop, idx, v, cw, tx);
+                } else {
+                    let lift = if v.ghost.is_none() && hov(Hit::App(idx)) { 4.0 } else { 0.0 };
+                    self.tile(tile, tx, ry - lift);
+                }
+            }
+            let vis = intersect(&cell, &area);
+            if vis.bottom > vis.top {
+                out.hits.push((vis, Hit::App(idx)));
+                for (sr, k) in subs {
+                    let sv = intersect(&sr, &area);
+                    if sv.bottom > sv.top {
+                        out.hits.push((sv, Hit::BigApp(idx, k)));
+                    }
+                }
+                out.tiles.push((cell, drop, idx));
+            }
+        }
+        self.unclip();
+        // 続きがある時は、右側に ︿ ﹀ を出す(押しても送れる)
+        if rows > MAX_ROWS {
+            let ax = w / 2.0 + (TILES_PER_ROW as f32 * (TILE_W + TILE_GAP_X)) / 2.0 + 8.0;
+            let bottom = apps_top + apps_h(rows);
+            let page = format!("{}/{}", first_row + 1, rows - MAX_ROWS + 1);
+            self.text(&page, &self.f.tag, rect(ax, (apps_top + bottom) / 2.0 - 10.0, ax + 40.0, (apps_top + bottom) / 2.0 + 10.0), 0.75);
+            for (hit, glyph, top, on) in [
+                (Hit::AppsUp, "\u{E70E}", apps_top, first_row > 0),
+                (Hit::AppsDown, "\u{E70D}", bottom - 24.0, first_row + MAX_ROWS < rows),
+            ] {
+                if on {
+                    let r = rect(ax - 4.0, top, ax + 24.0, top + 24.0);
+                    self.text(glyph, &self.f.icon_small, r, if hov(hit) { 1.0 } else { 0.8 });
+                    out.hits.push((r, hit));
+                }
+            }
+        }
+        // つかんでいるアプリは、マウスの所に少し浮かせて描く
+        if let Some((gi, gx, gy)) = v.ghost {
+            if let Some(tile) = v.apps.get(gi) {
+                self.tile(tile, gx - TILE_W / 2.0, gy - ICON / 2.0 - 6.0);
+            }
+        }
+        y += apps_h(rows.max(v.layout_rows));
+
+        // Web の行(検索で全部外れた時も、高さはそのまま取っておく)
+        if web_h > 0.0 {
+            y += WEB_TOP;
+            if !v.webs.is_empty() {
+                let tag_w = self.measure("WEB", &self.f.tag);
+                let widths: Vec<f32> = v.webs.iter().map(|wt| 27.0 + self.measure(wt.name, &self.f.web)).collect();
+                // 「WEB」+ 間 + 項目(項目どうしの間も含む)
+                let row_w = tag_w + widths.iter().map(|x| x + FOOT_GAP).sum::<f32>();
+                let mut x = (w - row_w) / 2.0;
+                self.text("WEB", &self.f.tag, rect(x, y, x + tag_w + 2.0, y + WEB_H), 0.75);
+                x += tag_w + FOOT_GAP;
+                for (i, (wt, iw)) in v.webs.iter().zip(&widths).enumerate() {
+                    let a = if hov(Hit::Web(i)) { 1.0 } else { 0.9 };
+                    self.circle(x + 10.0, y + WEB_H / 2.0, 10.0, web_color(wt.name));
+                    self.plain(&initial(wt.name), &self.f.initial, rect(x, y, x + 20.0, y + WEB_H), white(1.0));
+                    self.text(wt.name, &self.f.web, rect(x + 27.0, y, x + iw + 2.0, y + WEB_H), a);
+                    if hov(Hit::Web(i)) {
+                        self.line(x + 27.0, y + WEB_H, x + iw, y + WEB_H, 1.0, self.fg(0.75));
+                    }
+                    out.hits.push((rect(x - 4.0, y - 4.0, x + iw + 4.0, y + WEB_H + 4.0), Hit::Web(i)));
+                    x += iw + FOOT_GAP;
+                }
+            }
+            y += WEB_H;
+        }
+        y += FOOT_TOP;
+
+        // 下の行: PCの状態 | ⚙ ⏻
+        let items: [(&str, &IDWriteTextFormat, Option<Hit>); 4] = [
+            (v.stats, &self.f.small, None),
+            ("|", &self.f.small, None),
+            ("\u{E713}", &self.f.icon_small, Some(Hit::Gear)),
+            ("\u{E7E8}", &self.f.icon_small, Some(Hit::Power)),
+        ];
+        let widths: Vec<f32> = items.iter().map(|(s, f, _)| self.measure(s, f)).collect();
+        let row_w: f32 = widths.iter().sum::<f32>() + FOOT_GAP * (items.len() - 1) as f32;
+        let mut x = (w - row_w) / 2.0;
+        let mut power_rect = rect(0.0, 0.0, 0.0, 0.0);
+        for ((s, f, hit), iw) in items.iter().zip(&widths) {
+            let a = match hit {
+                Some(hh) if hov(*hh) || (*hh == Hit::Power && v.power_open) => 1.0,
+                _ => 0.9,
+            };
+            let r = rect(x, y, x + iw + 2.0, y + FOOT_H);
+            self.text(s, f, r, a);
+            if let Some(hh) = hit {
+                out.hits.push((rect(r.left - 8.0, r.top - 6.0, r.right + 8.0, r.bottom + 6.0), *hh));
+                if *hh == Hit::Power {
+                    power_rect = r;
+                }
+            }
+            x += iw + FOOT_GAP;
+        }
+        // 電源の項目: ⏻ の右に縦並び、⏻ の高さから下へ
+        if v.power_open {
+            let px = power_rect.right + 16.0;
+            let mut py = power_rect.top;
+            for (i, name) in POWER_ITEMS.iter().enumerate() {
+                if i == 4 {
+                    // 「ランチャーを終了」は電源とは別物なので、少し離す
+                    py += 8.0;
+                }
+                let armed = v.power_armed == Some(i);
+                let label = if armed { format!("もう一度押すと{name}") } else { name.to_string() };
+                let iw = self.measure(&label, &self.f.small);
+                if armed {
+                    self.fill_round(rect(px - 6.0, py - 2.0, px + iw + 8.0, py + FOOT_H + 2.0), 6.0, self.acc(1.0));
+                    self.plain(&label, &self.f.small, rect(px, py, px + iw + 2.0, py + FOOT_H), on_color(self.pal.accent));
+                } else {
+                    let a = if hov(Hit::PowerItem(i)) { 1.0 } else { 0.9 };
+                    self.text(&label, &self.f.small, rect(px, py, px + iw + 2.0, py + FOOT_H), a);
+                }
+                out.hits.push((rect(px - 6.0, py - 2.0, px + iw + 8.0, py + FOOT_H + 2.0), Hit::PowerItem(i)));
+                py += FOOT_H + 4.0;
+            }
+        }
+
+        if let Some(fv) = &v.folder {
+            self.draw_folder(fv, v, &mut out);
+        }
+        if let Some(sv) = &v.settings {
+            self.draw_settings(sv, v, &mut out);
+        }
+
+        unsafe {
+            if let Err(e) = rt.EndDraw(None, None) {
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    out.ok = false;
+                    return out;
+                }
+            }
+        }
+        self.present();
+        out
+    }
+
+    /// 開く時の動きの途中の値(濃さ 0〜255、下へずらす量 ピクセル)
+    /// 今の濃さと位置のずれ(閉じる動きをここから始めるため)
+    pub fn motion(&self) -> (u8, i32) {
+        (self.fade, self.shift)
+    }
+
+    pub fn set_motion(&mut self, fade: u8, shift: i32) {
+        self.fade = fade;
+        self.shift = shift;
+    }
+
+    /// 描いてある画像を、今の濃さと位置で窓に渡す(描き直さない)
+    pub fn present(&self) {
+        let Some(sf) = &self.surface else { return };
+        let src = POINT { x: 0, y: 0 };
+        let at = POINT { x: sf.origin.x, y: sf.origin.y + self.shift };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: self.fade, AlphaFormat: AC_SRC_ALPHA as u8 };
+        unsafe {
+            let _ = UpdateLayeredWindow(sf.hwnd, HDC::default(), Some(&at), Some(&sf.size), sf.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+        }
+    }
+
+    /// 開いたフォルダー: 真ん中に箱を出し、名前(押すと変えられる)と中のアプリを4列で並べる
+    fn draw_folder(&self, fv: &FolderView, v: &View, out: &mut DrawOut) {
+        const COLS: usize = 4;
+        const PAD: f32 = 24.0;
+        const HEAD: f32 = 60.0;
+        let (w, h) = self.size;
+        let hov = |hit: Hit| v.hover == Some(hit);
+        self.fill(rect(0.0, 0.0, w, h), color(0.0, 0.0, 0.0, 0.25));
+        out.hits.push((rect(0.0, 0.0, w, h), Hit::FolderOutside));
+
+        let rows = fv.apps.len().max(1).div_ceil(COLS);
+        let bw = COLS as f32 * TILE_W + (COLS - 1) as f32 * TILE_GAP_X + PAD * 2.0;
+        let bh = HEAD + rows as f32 * TILE_H + (rows - 1) as f32 * TILE_GAP_Y + PAD;
+        let (bx, by) = ((w - bw) / 2.0, (h - bh) / 2.0);
+        let bbox = rect(bx, by, bx + bw, by + bh);
+        self.fill_round(bbox, 18.0, self.panel(0.80));
+        self.stroke_round(bbox, 18.0, if fv.out { self.acc(1.0) } else { self.fg(0.12) });
+        out.hits.push((bbox, Hit::FolderBox));
+        out.folder_box = bbox;
+
+        // 名前。押すと書き換えられる
+        // 右上: 大きさの切り替え(1x1 ⇔ 2x2)
+        let label = if fv.big { "1×1 にする" } else { "2×2 にする" };
+        let sw = self.measure(label, &self.f.tab) + 20.0;
+        let sr = rect(bx + bw - PAD - sw, by + 18.0, bx + bw - PAD, by + 44.0);
+        self.fill_round(sr, 6.0, self.fg(if hov(Hit::FolderSize) { 0.20 } else { 0.10 }));
+        self.plain(label, &self.f.tab, sr, self.fg(0.9));
+        out.hits.push((sr, Hit::FolderSize));
+        let nr = rect(bx + PAD + sw + 8.0, by + 16.0, bx + bw - PAD - sw - 8.0, by + 16.0 + 30.0);
+        if v.focus == Field::FolderName {
+            self.fill_round(nr, 6.0, self.fg(0.08));
+            self.stroke_round(nr, 6.0, self.acc(1.0));
+            out.caret = self.input(fv.name, "名前", &self.f.title, rect(nr.left + 10.0, nr.top + 3.0, nr.right - 10.0, nr.bottom - 3.0), true, false);
+        } else {
+            if hov(Hit::FolderName) {
+                self.fill_round(nr, 6.0, self.fg(0.06));
+            }
+            self.plain(fv.name, &self.f.folder, nr, self.fg(0.95));
+        }
+        out.hits.push((nr, Hit::FolderName));
+
+        for (i, tile) in fv.apps.iter().enumerate() {
+            let tx = bx + PAD + (i % COLS) as f32 * (TILE_W + TILE_GAP_X);
+            let ty = by + HEAD + (i / COLS) as f32 * (TILE_H + TILE_GAP_Y) + 4.0;
+            if fv.ghost.is_some_and(|g| g.0 == i) {
+                let ix = tx + (TILE_W - ICON) / 2.0;
+                self.fill_round(rect(ix, ty, ix + ICON, ty + ICON), 12.0, self.fg(0.10));
+                self.stroke_round(rect(ix, ty, ix + ICON, ty + ICON), 12.0, self.fg(0.35));
+            } else {
+                let lift = if fv.ghost.is_none() && hov(Hit::FolderApp(i)) { 4.0 } else { 0.0 };
+                self.tile(tile, tx, ty - lift);
+            }
+            let cell = rect(tx, ty - 6.0, tx + TILE_W, ty + TILE_H);
+            out.hits.push((cell, Hit::FolderApp(i)));
+            out.folder_tiles.push((cell, cell, i));
+        }
+        if fv.out {
+            let msg = "離すとフォルダーから出します";
+            let tw = self.measure(msg, &self.f.hint) + 4.0;
+            self.text(msg, &self.f.hint, rect((w - tw) / 2.0, by + bh + 10.0, (w + tw) / 2.0, by + bh + 30.0), 0.9);
+        }
+        if let Some((gi, gx, gy)) = fv.ghost {
+            if let Some(tile) = fv.apps.get(gi) {
+                self.tile(tile, gx - TILE_W / 2.0, gy - ICON / 2.0 - 6.0);
+            }
+        }
+    }
+
+    /// 設定画面(⚙)。アプリ タブ: 全部のアプリから画面に出す物を選ぶ。Web タブ: 名前と URL の追加・削除
+    fn draw_settings(&self, sv: &SettingsView, v: &View, out: &mut DrawOut) {
+        let (w, h) = self.size;
+        let hov = |hit: Hit| v.hover == Some(hit);
+        let accent = self.acc(1.0);
+        // 色タブでは後ろを暗くしない(変えた色が後ろの画面でどう見えるか確かめながら選べるように)
+        if sv.tab != 2 {
+            self.fill(rect(0.0, 0.0, w, h), color(0.0, 0.0, 0.0, 0.25));
+        }
+        out.hits.push((rect(0.0, 0.0, w, h), Hit::SetOutside));
+
+        let bh = (h * 0.76).min(600.0);
+        let (bx, by) = ((w - BOX_W) / 2.0, (h - bh) / 2.0);
+        let bright = bx + BOX_W;
+        let bbox = rect(bx, by, bright, by + bh);
+        self.fill_round(bbox, 14.0, self.panel(0.94));
+        self.stroke_round(bbox, 14.0, self.fg(0.12));
+        out.hits.push((bbox, Hit::SetBox));
+
+        // 見出し: 設定 …… アプリ Web ✕
+        let hy = by + 14.0;
+        self.plain("設定", &self.f.title, rect(bx + 18.0, hy, bx + 120.0, hy + 28.0), self.fg(1.0));
+        let close = rect(bright - 18.0 - 28.0, hy, bright - 18.0, hy + 28.0);
+        self.plain("\u{E711}", &self.f.icon_small, close, self.fg(if hov(Hit::SetClose) { 1.0 } else { 0.7 }));
+        out.hits.push((close, Hit::SetClose));
+        let mut rx = close.left - 6.0;
+        for (i, name) in ["アプリ", "Web", "色", "画面"].iter().enumerate().rev() {
+            let tw = self.measure(name, &self.f.tab) + 24.0;
+            let r = rect(rx - tw, hy + 1.0, rx, hy + 27.0);
+            if sv.tab == i {
+                self.fill_round(r, 6.0, self.fg(0.14));
+            }
+            let a = if sv.tab == i || hov(Hit::SetTab(i)) { 1.0 } else { 0.7 };
+            self.plain(name, &self.f.tab, r, self.fg(a));
+            out.hits.push((r, Hit::SetTab(i)));
+            rx -= tw + 6.0;
+        }
+        let mut cy = hy + 28.0 + 12.0;
+        let (lx, lr) = (bx + 18.0, bright - 18.0);
+
+        if sv.tab == 0 {
+            // 検索欄
+            let sr = rect(lx, cy, lr, cy + 36.0);
+            self.fill_round(sr, 8.0, self.fg(0.08));
+            self.line(sr.left + 4.0, sr.bottom - 1.0, sr.right - 4.0, sr.bottom - 1.0, 2.0, accent);
+            self.plain("\u{E721}", &self.f.icon, rect(sr.left + 6.0, sr.top, sr.left + 30.0, sr.bottom), self.fg(0.8));
+            let c = self.input(
+                sv.query,
+                "インストールされているアプリを検索",
+                &self.f.search,
+                rect(sr.left + 34.0, sr.top + 6.0, sr.right - 10.0, sr.bottom - 6.0),
+                v.focus == Field::SetSearch,
+                false,
+            );
+            if v.focus == Field::SetSearch {
+                out.caret = c;
+            }
+            out.hits.push((sr, Hit::SetSearch));
+            cy += 36.0 + 6.0;
+            self.plain(
+                "オンにしたアプリが画面に並びます。新しく入れたアプリも自動でこの一覧に出ます。",
+                &self.f.hint,
+                rect(lx, cy, lr, cy + 20.0),
+                self.fg(0.75),
+            );
+            cy += 24.0;
+
+            // 一覧(スクロールする)
+            let list = rect(bx + 10.0, cy, bright - 10.0, by + bh - 10.0);
+            out.list_h = list.bottom - list.top;
+            self.clip(list);
+            let first = ((sv.scroll / ROW_H).floor().max(0.0) as usize).min(sv.rows.len());
+            let last = (((sv.scroll + out.list_h) / ROW_H).ceil() as usize).min(sv.rows.len());
+            out.rows_drawn = first..last.max(first);
+            for i in out.rows_drawn.clone() {
+                let row = &sv.rows[i];
+                let top = list.top - sv.scroll + i as f32 * ROW_H;
+                let r = rect(list.left, top, list.right, top + ROW_H);
+                if hov(Hit::Toggle(i)) {
+                    self.fill_round(rect(r.left, r.top + 1.0, r.right, r.bottom - 1.0), 6.0, self.fg(0.06));
+                }
+                let x0 = r.left + 8.0;
+                let mid = top + ROW_H / 2.0;
+                self.icon(row.icon, row.name, rect(x0, mid - ROW_ICON / 2.0, x0 + ROW_ICON, mid + ROW_ICON / 2.0));
+                // 右端: スイッチ
+                let tr = rect(r.right - 8.0 - 34.0, mid - 9.0, r.right - 8.0, mid + 9.0);
+                self.fill_round(tr, 9.0, if row.on { accent } else { self.fg(0.18) });
+                self.circle(if row.on { tr.right - 9.0 } else { tr.left + 9.0 }, mid, 6.0, white(1.0));
+                let mut name_r = tr.left - 12.0;
+                if row.new {
+                    let bw = self.measure("NEW", &self.f.badge) + 10.0;
+                    let br = rect(name_r - bw, mid - 6.5, name_r, mid + 6.5);
+                    self.fill_round(br, 6.5, accent);
+                    self.plain("NEW", &self.f.badge, br, on_color(self.pal.accent));
+                    name_r = br.left - 8.0;
+                }
+                self.plain(row.name, &self.f.row, rect(x0 + ROW_ICON + 12.0, top, name_r, top + ROW_H), self.fg(0.95));
+                // 一覧の外にはみ出た部分は押せないようにする
+                let vis = rect(r.left, r.top.max(list.top), r.right, r.bottom.min(list.bottom));
+                if vis.bottom > vis.top {
+                    out.hits.push((vis, Hit::Toggle(i)));
+                }
+            }
+            if sv.rows.is_empty() {
+                self.plain(
+                    "見つかりません(一覧を読み込み中のこともあります)",
+                    &self.f.hint,
+                    rect(list.left + 8.0, list.top, list.right, list.top + ROW_H),
+                    self.fg(0.75),
+                );
+            }
+            self.unclip();
+        } else if sv.tab == 2 {
+            self.draw_colors(&sv.color, v, out, lx, lr, cy);
+        } else if sv.tab == 3 {
+            // 画面タブ: Windows 標準の切り替え(ランチャーを止めてもそのまま残る)
+            let sc = &sv.screen;
+            for (label, on, hit) in [
+                ("パソコンを立ち上げた時に、ランチャーも起動する", sc.autostart, Hit::ShellAutostart),
+                ("デスクトップのアイコンを隠す", sc.icons_hidden, Hit::ShellIcons),
+                ("タスクバーを自動で隠す(画面の一番下にマウスを持っていくと出ます)", sc.autohide, Hit::ShellTaskbar),
+                ("再起動とシャットダウンは、もう一度押して確かめてから実行する", sc.power_confirm, Hit::ShellConfirm),
+            ] {
+                let row = rect(lx - 8.0, cy, lr + 8.0, cy + 36.0);
+                self.switch_row(label, on, true, row, hit, v, out);
+                cy += 38.0;
+            }
+            cy += 6.0;
+            for line in [
+                "アイコンとタスクバーは Windows の標準の切り替えです。ランチャーを止めても、そのまま残ります。",
+                "使うのをやめる時は、先にこの3つ(起動・アイコン・タスクバー)をオフにしてください。",
+                "ランチャーを終わらせるには ⏻ →「ランチャーを終了」。",
+            ] {
+                self.plain(line, &self.f.hint, rect(lx, cy, lr, cy + 20.0), self.fg(0.75));
+                cy += 22.0;
+            }
+        } else {
+            // 追加の欄: 名前・URL・追加
+            let ih = 32.0;
+            let add = rect(lr - 64.0, cy, lr, cy + ih);
+            let name = rect(lx, cy, lx + 170.0, cy + ih);
+            let url = rect(name.right + 8.0, cy, add.left - 8.0, cy + ih);
+            for (r, s, ph, field, hit) in [
+                (name, sv.web_name, "名前(例: YouTube Studio)", Field::WebName, Hit::WebName),
+                (url, sv.web_url, "https://...", Field::WebUrl, Hit::WebUrl),
+            ] {
+                let focused = v.focus == field;
+                self.fill_round(r, 6.0, self.fg(0.06));
+                self.stroke_round(r, 6.0, if focused { accent } else { self.fg(0.15) });
+                let c = self.input(s, ph, &self.f.row, rect(r.left + 10.0, r.top + 4.0, r.right - 8.0, r.bottom - 4.0), focused, false);
+                if focused {
+                    out.caret = c;
+                }
+                out.hits.push((r, hit));
+            }
+            self.fill_round(add, 6.0, self.acc(if hov(Hit::WebAdd) { 0.8 } else { 1.0 }));
+            self.plain("追加", &self.f.tab, add, on_color(self.pal.accent));
+            out.hits.push((add, Hit::WebAdd));
+            cy += ih + 6.0;
+            self.plain("名前と URL を入れて「追加」(Enter でも可)。Tab で欄を移れます。", &self.f.hint, rect(lx, cy, lr, cy + 20.0), self.fg(0.75));
+            cy += 26.0;
+
+            for (i, wt) in v.all_webs.iter().enumerate() {
+                let top = cy + i as f32 * ROW_H;
+                if top + ROW_H > by + bh - 10.0 {
+                    break;
+                }
+                let mid = top + ROW_H / 2.0;
+                let x0 = lx;
+                self.circle(x0 + 10.0, mid, 10.0, web_color(wt.name));
+                self.plain(&initial(wt.name), &self.f.initial, rect(x0, mid - 10.0, x0 + 20.0, mid + 10.0), white(1.0));
+                let del_w = self.measure("削除", &self.f.tab) + 12.0;
+                let del = rect(lr - del_w, mid - 12.0, lr, mid + 12.0);
+                self.plain("削除", &self.f.tab, del, self.fg(if hov(Hit::WebDel(i)) { 1.0 } else { 0.6 }));
+                out.hits.push((del, Hit::WebDel(i)));
+                let nw = self.measure(wt.name, &self.f.row).min(200.0);
+                self.plain(wt.name, &self.f.row, rect(x0 + 32.0, top, x0 + 32.0 + nw + 2.0, top + ROW_H), self.fg(0.95));
+                self.plain(wt.url, &self.f.url, rect(x0 + 32.0 + nw + 14.0, top, del.left - 10.0, top + ROW_H), self.fg(0.5));
+            }
+            if v.all_webs.is_empty() {
+                self.plain("まだありません。", &self.f.hint, rect(lx, cy, lr, cy + ROW_H), self.fg(0.75));
+            }
+        }
+    }
+
+    /// スイッチの行(on: 入っているか、enabled: 押せるか)
+    #[allow(clippy::too_many_arguments)]
+    fn switch_row(&self, label: &str, on: bool, enabled: bool, row: D2D_RECT_F, hit: Hit, v: &View, out: &mut DrawOut) {
+        let a = if enabled { 1.0 } else { 0.4 };
+        if enabled && v.hover == Some(hit) {
+            self.fill_round(row, 6.0, self.fg(0.06));
+        }
+        let (lx, lr) = (row.left + 8.0, row.right - 8.0);
+        self.plain(label, &self.f.row, rect(lx, row.top, lr - 50.0, row.bottom), self.fg(0.95 * a));
+        let mid = (row.top + row.bottom) / 2.0;
+        let tr = rect(lr - 34.0, mid - 9.0, lr, mid + 9.0);
+        self.fill_round(tr, 9.0, if on { self.acc(a) } else { self.fg(0.18 * a) });
+        self.circle(if on { tr.right - 9.0 } else { tr.left + 9.0 }, mid, 6.0, white(a));
+        if enabled {
+            out.hits.push((row, hit));
+        }
+    }
+
+    /// 色タブ: 自動のスイッチ、何の色を変えるか、色の四角と色相の帯、色見本、幕の濃さ、元に戻す
+    fn draw_colors(&self, cv: &ColorView, v: &View, out: &mut DrawOut, lx: f32, lr: f32, mut cy: f32) {
+        let hov = |hit: Hit| v.hover == Some(hit);
+        let accent = self.acc(1.0);
+
+        // 自動のスイッチ
+        let row = rect(lx - 8.0, cy, lr + 8.0, cy + 36.0);
+        if hov(Hit::ThemeAuto) {
+            self.fill_round(row, 6.0, self.fg(0.06));
+        }
+        self.switch_row("下の画面の明るさに合わせて、文字と幕の色を自動で決める", cv.auto, true, row, Hit::ThemeAuto, v, out);
+        cy += 38.0;
+        // 色みの取り入れ(自動の時だけ使う)
+        let row = rect(lx - 8.0, cy, lr + 8.0, cy + 36.0);
+        self.switch_row("下の画面の色みも取り入れる(文字に色を付け、強調の色も選ぶ)", cv.tint, cv.auto, row, Hit::ThemeTint, v, out);
+        cy += 38.0;
+        let note = if cv.auto {
+            match (cv.tinted, cv.bright) {
+                (true, true) => "下の画面は明るいので、その色みの暗い文字にしています。文字か幕の色を選ぶと自動は切れます。",
+                (true, false) => "下の画面は暗いので、その色みの明るい文字にしています。文字か幕の色を選ぶと自動は切れます。",
+                (false, true) => "下の画面は明るいので、黒い文字にしています。文字か幕の色を選ぶと自動は切れます。",
+                (false, false) => "下の画面は暗いので、白い文字にしています。文字か幕の色を選ぶと自動は切れます。",
+            }
+        } else {
+            "四角と帯をドラッグして色を選びます。変えた色はすぐ後ろの画面に出ます。"
+        };
+        self.plain(note, &self.f.hint, rect(lx, cy, lr, cy + 20.0), self.fg(0.75));
+        cy += 28.0;
+
+        // 何の色を変えるか
+        let colors = [v.pal.fg, v.pal.veil, v.pal.accent];
+        let mut x = lx;
+        for (i, name) in ["文字", "幕", "強調"].iter().enumerate() {
+            let tw = self.measure(name, &self.f.tab) + 46.0;
+            let r = rect(x, cy, x + tw, cy + 30.0);
+            if cv.target == i {
+                self.fill_round(r, 8.0, self.fg(0.14));
+                self.stroke_round(r, 8.0, accent);
+            } else if hov(Hit::ThemeTarget(i)) {
+                self.fill_round(r, 8.0, self.fg(0.07));
+            }
+            self.circle(r.left + 17.0, cy + 15.0, 8.0, hex(colors[i], 1.0));
+            self.stroke_circle(r.left + 17.0, cy + 15.0, 8.0, 1.0, self.fg(0.4));
+            self.plain(name, &self.f.tab, rect(r.left + 30.0, cy, r.right - 6.0, cy + 30.0), self.fg(0.95));
+            out.hits.push((r, Hit::ThemeTarget(i)));
+            x = r.right + 8.0;
+        }
+        cy += 42.0;
+
+        // 色の四角(横: 鮮やかさ、縦: 明るさ)と色相の帯
+        let (h, s, val) = cv.hsv;
+        const PH: f32 = 170.0;
+        let sq = rect(lx, cy, lx + 250.0, cy + PH);
+        let pure = hex(hsv_to_rgb(h, 1.0, 1.0), 1.0);
+        self.fill(sq, pure);
+        self.fill_gradient(sq, (sq.left, 0.0), (sq.right, 0.0), &[(0.0, white(1.0)), (1.0, white(0.0))]);
+        self.fill_gradient(sq, (0.0, sq.top), (0.0, sq.bottom), &[(0.0, color(0.0, 0.0, 0.0, 0.0)), (1.0, color(0.0, 0.0, 0.0, 1.0))]);
+        self.stroke_round(sq, 2.0, self.fg(0.25));
+        let (mx, my) = (sq.left + s * (sq.right - sq.left), sq.top + (1.0 - val) * PH);
+        self.stroke_circle(mx, my, 7.0, 2.5, color(0.0, 0.0, 0.0, 0.6));
+        self.stroke_circle(mx, my, 7.0, 1.5, white(1.0));
+        out.hits.push((sq, Hit::ThemeSV));
+        out.pick[0] = sq;
+
+        let hb = rect(sq.right + 12.0, cy, sq.right + 34.0, cy + PH);
+        let stops: Vec<(f32, Color)> = (0..=6).map(|k| (k as f32 / 6.0, hex(hsv_to_rgb(k as f32 * 60.0, 1.0, 1.0), 1.0))).collect();
+        self.fill_gradient(hb, (0.0, hb.top), (0.0, hb.bottom), &stops);
+        self.stroke_round(hb, 2.0, self.fg(0.25));
+        let hy = hb.top + h / 360.0 * PH;
+        self.fill_round(rect(hb.left - 3.0, hy - 3.0, hb.right + 3.0, hy + 3.0), 2.0, white(1.0));
+        self.stroke_round(rect(hb.left - 3.0, hy - 3.0, hb.right + 3.0, hy + 3.0), 2.0, color(0.0, 0.0, 0.0, 0.6));
+        out.hits.push((hb, Hit::ThemeHue));
+        out.pick[1] = hb;
+
+        // 右: 今の色と色見本
+        let rx = hb.right + 20.0;
+        let cur = colors[cv.target];
+        let pr = rect(rx, cy, lr, cy + 44.0);
+        self.fill_round(pr, 8.0, hex(cur, 1.0));
+        self.stroke_round(pr, 8.0, self.fg(0.3));
+        self.plain(&format!("#{cur:06X}"), &self.f.tab, pr, on_color(cur));
+        let sy = cy + 60.0;
+        const D: f32 = 22.0;
+        let gap = ((lr - rx) - D * 6.0) / 5.0;
+        for (k, &c) in SWATCHES.iter().enumerate() {
+            let x = rx + (k % 6) as f32 * (D + gap);
+            let y = sy + (k / 6) as f32 * (D + 10.0);
+            let (cx, cyy) = (x + D / 2.0, y + D / 2.0);
+            self.circle(cx, cyy, D / 2.0, hex(c, 1.0));
+            self.stroke_circle(cx, cyy, D / 2.0, 1.0, self.fg(if hov(Hit::ThemeSwatch(k)) { 0.9 } else { 0.3 }));
+            out.hits.push((rect(x - 2.0, y - 2.0, x + D + 2.0, y + D + 2.0), Hit::ThemeSwatch(k)));
+        }
+        cy += PH + 22.0;
+
+        // 幕の濃さ
+        let pct = (v.pal.veil_alpha * 100.0).round();
+        self.plain(&format!("幕の濃さ  {pct}%"), &self.f.row, rect(lx, cy, lx + 140.0, cy + 24.0), self.fg(0.95));
+        let track = rect(lx + 150.0, cy + 9.0, lr, cy + 15.0);
+        self.fill_round(track, 3.0, self.fg(0.18));
+        let t = (v.pal.veil_alpha / 0.8).clamp(0.0, 1.0);
+        let kx = track.left + t * (track.right - track.left);
+        self.fill_round(rect(track.left, track.top, kx, track.bottom), 3.0, accent);
+        self.circle(kx, cy + 12.0, 8.0, white(1.0));
+        self.stroke_circle(kx, cy + 12.0, 8.0, 1.0, color(0.0, 0.0, 0.0, 0.3));
+        let hit = rect(track.left - 8.0, cy, track.right + 8.0, cy + 24.0);
+        out.hits.push((hit, Hit::ThemeAlpha));
+        out.pick[2] = rect(track.left, cy, track.right, cy + 24.0);
+        cy += 40.0;
+
+        // 元に戻す
+        let label = "元の色に戻す";
+        let bw = self.measure(label, &self.f.tab) + 24.0;
+        let br = rect(lx, cy, lx + bw, cy + 30.0);
+        self.fill_round(br, 6.0, self.fg(if hov(Hit::ThemeReset) { 0.18 } else { 0.10 }));
+        self.plain(label, &self.f.tab, br, self.fg(0.9));
+        out.hits.push((br, Hit::ThemeReset));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 単色の画素(B, G, R, 未使用)を n 個
+    fn px(v: u32, n: usize) -> Vec<u8> {
+        std::iter::repeat([(v & 255) as u8, ((v >> 8) & 255) as u8, ((v >> 16) & 255) as u8, 0]).take(n).flatten().collect()
+    }
+
+    #[test]
+    fn 色みを読む() {
+        // 青っぽい画面 → 色相は青(220度前後)
+        let u = analyze(&px(0x3060c0, 100));
+        assert!((u.hue.unwrap() - 220.0).abs() < 15.0, "{u:?}");
+        // 灰色 → 色みなし
+        assert!(analyze(&px(0x808080, 100)).hue.is_none());
+        // 赤と少しの緑 → 赤が勝つ(0度付近。円なので 350〜10)
+        let mut v = px(0xd02020, 80);
+        v.extend(px(0x20c020, 20));
+        let h = analyze(&v).hue.unwrap();
+        assert!(!(15.0..345.0).contains(&h), "{h}");
+    }
+
+    #[test]
+    fn 選んだ色は読みやすい() {
+        for hue in (0..360).step_by(30) {
+            for (bg, dark) in [(0xf0f0f0, true), (0xd8e4ff, true), (0x101018, false), (0x404858, false)] {
+                let (t, a) = tint_colors(hue as f32, bg, dark);
+                assert!(contrast(t, bg) >= 4.5, "文字 hue{hue} bg#{bg:06X} → #{t:06X} {}", contrast(t, bg));
+                assert!(contrast(a, bg) >= 3.0, "強調 hue{hue} bg#{bg:06X} → #{a:06X} {}", contrast(a, bg));
+            }
+        }
+    }
+}
