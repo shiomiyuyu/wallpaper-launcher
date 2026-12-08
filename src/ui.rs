@@ -121,6 +121,52 @@ pub enum Hit {
     Win(usize),
     /// 検索欄
     Search,
+    /// 画面タブ: 画面の並びを変える(配置の編集を始める)
+    ShellLayout,
+    /// 配置の編集中: 動かせる塊・上の帯・元に戻す・完了
+    Block(Block),
+    EditBar,
+    EditReset,
+    EditDone,
+}
+
+/// 画面の上で、ひとまとまりで動かせる塊(配置の編集で動かす単位)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Block {
+    Clock,
+    Search,
+    Wins,
+    Apps,
+    Web,
+    Foot,
+}
+
+impl Block {
+    pub const ALL: [Block; 6] = [Block::Clock, Block::Search, Block::Wins, Block::Apps, Block::Web, Block::Foot];
+
+    /// config.json に書く名前
+    pub fn key(self) -> &'static str {
+        match self {
+            Block::Clock => "clock",
+            Block::Search => "search",
+            Block::Wins => "wins",
+            Block::Apps => "apps",
+            Block::Web => "web",
+            Block::Foot => "foot",
+        }
+    }
+
+    /// 編集中に塊の上に出す名前
+    fn label(self) -> &'static str {
+        match self {
+            Block::Clock => "時計",
+            Block::Search => "検索",
+            Block::Wins => "開いている窓",
+            Block::Apps => "アプリ",
+            Block::Web => "Web",
+            Block::Foot => "状態と ⚙ ⏻",
+        }
+    }
 }
 
 impl Hit {
@@ -267,6 +313,12 @@ pub struct View<'a> {
     /// 開いているウィンドウ(先頭が、開く直前に一番前にあった物)と、選んでいる物
     pub wins: Vec<WinTile<'a>>,
     pub win_sel: Option<usize>,
+    /// 塊ごとの置き場所: (真ん中の x, 上端の y) を画面の幅・高さに対する割合で。None は既定(縦に積んだ並び)
+    pub place: [Option<(f32, f32)>; 6],
+    /// 配置の編集中か、つかんでいる塊、真ん中の線に吸い付いているか
+    pub edit: bool,
+    pub edit_drag: Option<Block>,
+    pub edit_snap: bool,
 }
 
 pub struct DrawOut {
@@ -290,6 +342,10 @@ pub struct DrawOut {
     pub pick: [D2D_RECT_F; 3],
     /// 縮小画面を重ねる場所(DIP)と、wins の何番目か。最小化中の物と、上に箱が出ている時は入れない
     pub thumbs: Vec<(D2D_RECT_F, usize)>,
+    /// 描いた塊の場所(配置の編集でつかむ位置を決めるのに使う)
+    pub blocks: Vec<(Block, D2D_RECT_F)>,
+    /// 画面の大きさ(DIP)
+    pub screen: (f32, f32),
 }
 
 /// 大きいフォルダーの箱の一辺(DIP)
@@ -1086,6 +1142,8 @@ impl Ui {
             folder_tiles: Vec::new(),
             pick: [rect(0.0, 0.0, 0.0, 0.0); 3],
             thumbs: Vec::new(),
+            blocks: Vec::new(),
+            screen: self.size,
         };
         self.pal = v.pal;
         let Some(rt) = self.rt.clone() else { return out };
@@ -1120,21 +1178,74 @@ impl Ui {
         }
         let wins_h = if n_wins > 0 { th + WIN_PAD * 2.0 + WIN_TITLE_H + WINS_BOTTOM } else { 0.0 };
         let total = base + wins_h;
-        let mut y = ((h - total) / 2.0).max(0.0);
+        let y0 = ((h - total) / 2.0).max(0.0);
 
-        // 時計と日付
+        // 中身の大きさを先に測る(塊ごとの場所を決めるため)
         let t = unsafe { GetLocalTime() };
         let clock = format!("{}:{:02}", t.wHour, t.wMinute);
-        // 見本は行の高さ = 文字の大きさ。DirectWrite は上に余白が付くので少し上げる
-        self.text(&clock, &self.f.clock, rect(0.0, y - 22.0, w, y + CLOCK_H + 20.0), 1.0);
-        y += CLOCK_H + DATE_GAP;
         const WD: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
         let date = format!("{}月{}日({})", t.wMonth, t.wDay, WD[t.wDayOfWeek as usize % 7]);
-        self.text(&date, &self.f.date, rect(0.0, y, w, y + DATE_H), 0.95);
-        y += DATE_H + SEARCH_TOP;
+        let clock_w = self.measure(&clock, &self.f.clock).max(self.measure(&date, &self.f.date)) + 8.0;
+
+        let bigs: Vec<bool> = v.apps.iter().map(|t| t.big).collect();
+        let (pos, rows, cols) = pack(&bigs);
+        out.app_rows = rows;
+        let grid_w = cols as f32 * TILE_W + cols.saturating_sub(1) as f32 * TILE_GAP_X;
+        let hint_w = v.hint.map(|hn| self.measure(hn, &self.f.web) + 4.0).unwrap_or(0.0);
+        let apps_w = grid_w.max(hint_w).max(TILE_W * 2.0);
+        let apps_block_h = apps_h(rows.max(v.layout_rows));
+
+        let (wins_n, wins_row_w, wins_ch) = self.wins_geom(v, th);
+
+        let web_tag_w = self.measure("WEB", &self.f.tag);
+        let web_widths: Vec<f32> = v.webs.iter().map(|wt| 27.0 + self.measure(wt.name, &self.f.web)).collect();
+        // 「WEB」+ 間 + 項目(項目どうしの間も含む)
+        let web_row_w = web_tag_w + web_widths.iter().map(|x| x + FOOT_GAP).sum::<f32>();
+
+        let foot_items: [(&str, &IDWriteTextFormat, Option<Hit>); 4] = [
+            (v.stats, &self.f.small, None),
+            ("|", &self.f.small, None),
+            ("\u{E713}", &self.f.icon_small, Some(Hit::Gear)),
+            ("\u{E7E8}", &self.f.icon_small, Some(Hit::Power)),
+        ];
+        let foot_widths: Vec<f32> = foot_items.iter().map(|(s, f, _)| self.measure(s, f)).collect();
+        let foot_row_w: f32 = foot_widths.iter().sum::<f32>() + FOOT_GAP * (foot_items.len() - 1) as f32;
+
+        // 既定の場所: 縦に積んだ並び(真ん中そろえ)。動かした塊は、保存した割合の場所へ置く(画面の外へは出さない)
+        let clock_t = y0;
+        let search_t = clock_t + CLOCK_H + DATE_GAP + DATE_H + SEARCH_TOP;
+        let wins_t = search_t + SEARCH_H + SEARCH_BOTTOM;
+        let apps_t = wins_t + wins_h;
+        let web_t = apps_t + apps_block_h + WEB_TOP;
+        let foot_t = apps_t + apps_block_h + web_h + FOOT_TOP;
+        let place = |b: Block, def_top: f32, bw: f32, bh: f32| -> D2D_RECT_F {
+            match v.place[b as usize] {
+                Some((fx, fy)) => {
+                    let m = 8.0;
+                    let left = (fx * w - bw / 2.0).clamp(m, (w - m - bw).max(m));
+                    let top = (fy * h).clamp(m, (h - m - bh).max(m));
+                    rect(left, top, left + bw, top + bh)
+                }
+                None => rect(w / 2.0 - bw / 2.0, def_top, w / 2.0 + bw / 2.0, def_top + bh),
+            }
+        };
+        let mid = |r: &D2D_RECT_F| (r.left + r.right) / 2.0;
+        let mut blocks: Vec<(Block, D2D_RECT_F)> = Vec::new();
+
+        // 時計と日付
+        let rc = place(Block::Clock, clock_t, clock_w, CLOCK_H + DATE_GAP + DATE_H);
+        blocks.push((Block::Clock, rc));
+        let (cx, y) = (mid(&rc), rc.top);
+        // 見本は行の高さ = 文字の大きさ。DirectWrite は上に余白が付くので少し上げる
+        self.text(&clock, &self.f.clock, rect(cx - w, y - 22.0, cx + w, y + CLOCK_H + 20.0), 1.0);
+        let dy = y + CLOCK_H + DATE_GAP;
+        self.text(&date, &self.f.date, rect(cx - w, dy, cx + w, dy + DATE_H), 0.95);
 
         // 検索欄(下線だけ)
-        let sx = (w - SEARCH_W) / 2.0;
+        let rc = place(Block::Search, search_t, SEARCH_W + 16.0, SEARCH_H);
+        blocks.push((Block::Search, rc));
+        let y = rc.top;
+        let sx = mid(&rc) - SEARCH_W / 2.0;
         self.line(sx, y + SEARCH_H - 0.5, sx + SEARCH_W, y + SEARCH_H - 0.5, 1.0, self.fg(0.55));
         let ty = y + 6.0;
         self.text("\u{E721}", &self.f.icon, rect(sx, ty, sx + 24.0, ty + 24.0), 0.9);
@@ -1143,27 +1254,24 @@ impl Ui {
             out.caret = caret;
         }
         out.hits.push((rect(sx - 8.0, y - 4.0, sx + SEARCH_W + 8.0, y + SEARCH_H + 4.0), Hit::Search));
-        y += SEARCH_H + SEARCH_BOTTOM;
 
         // 開いているウィンドウの段(縮小画面は DWM が後から窓の上に重ねる)
         if n_wins > 0 {
-            self.draw_wins(v, th, y, &mut out);
-            y += wins_h;
+            let rc = place(Block::Wins, wins_t, wins_row_w, wins_ch);
+            blocks.push((Block::Wins, rc));
+            self.draw_wins(v, th, wins_n, rc.left, rc.top, &mut out);
         }
 
-        // アプリ(8個ずつの行で、行ごとに中央そろえ)
-        let apps_top = y;
+        // アプリ(左上から詰めて並べ、使った列の幅で中央にそろえる)
+        let rc = place(Block::Apps, apps_t, apps_w, apps_block_h);
+        blocks.push((Block::Apps, rc));
+        let apps_top = rc.top;
+        let acx = mid(&rc);
         if let Some(hint) = v.hint {
-            let hw = self.measure(hint, &self.f.web) + 4.0;
-            self.text(hint, &self.f.web, rect((w - hw) / 2.0, y, (w + hw) / 2.0, y + APPS_MIN_H / 2.0), 0.9);
+            self.text(hint, &self.f.web, rect(acx - hint_w / 2.0, apps_top, acx + hint_w / 2.0, apps_top + APPS_MIN_H / 2.0), 0.9);
         }
-        // 左上から詰めて並べ、使った列の幅で中央にそろえる
-        let bigs: Vec<bool> = v.apps.iter().map(|t| t.big).collect();
-        let (pos, rows, cols) = pack(&bigs);
-        out.app_rows = rows;
         let first_row = v.app_scroll.min(rows.saturating_sub(MAX_ROWS));
-        let grid_w = cols as f32 * TILE_W + cols.saturating_sub(1) as f32 * TILE_GAP_X;
-        let gx0 = (w - grid_w) / 2.0;
+        let gx0 = acx - grid_w / 2.0;
         // 見せる段の外へはみ出す所(大きいフォルダーの半分など)は切る
         let area = rect(0.0, apps_top - 12.0, w, apps_top + apps_h(rows) + 2.0);
         self.clip(area);
@@ -1219,7 +1327,7 @@ impl Ui {
         self.unclip();
         // 続きがある時は、右側に ︿ ﹀ を出す(押しても送れる)
         if rows > MAX_ROWS {
-            let ax = w / 2.0 + (TILES_PER_ROW as f32 * (TILE_W + TILE_GAP_X)) / 2.0 + 8.0;
+            let ax = acx + (TILES_PER_ROW as f32 * (TILE_W + TILE_GAP_X)) / 2.0 + 8.0;
             let bottom = apps_top + apps_h(rows);
             let page = format!("{}/{}", first_row + 1, rows - MAX_ROWS + 1);
             self.text(&page, &self.f.tag, rect(ax, (apps_top + bottom) / 2.0 - 10.0, ax + 40.0, (apps_top + bottom) / 2.0 + 10.0), 0.75);
@@ -1240,20 +1348,17 @@ impl Ui {
                 self.tile(tile, gx - TILE_W / 2.0, gy - ICON / 2.0 - 6.0);
             }
         }
-        y += apps_h(rows.max(v.layout_rows));
 
-        // Web の行(検索で全部外れた時も、高さはそのまま取っておく)
+        // Web の行(検索で全部外れた時も、場所はそのまま取っておく)
         if web_h > 0.0 {
-            y += WEB_TOP;
+            let rc = place(Block::Web, web_t, web_row_w.max(80.0), WEB_H);
+            blocks.push((Block::Web, rc));
+            let y = rc.top;
             if !v.webs.is_empty() {
-                let tag_w = self.measure("WEB", &self.f.tag);
-                let widths: Vec<f32> = v.webs.iter().map(|wt| 27.0 + self.measure(wt.name, &self.f.web)).collect();
-                // 「WEB」+ 間 + 項目(項目どうしの間も含む)
-                let row_w = tag_w + widths.iter().map(|x| x + FOOT_GAP).sum::<f32>();
-                let mut x = (w - row_w) / 2.0;
-                self.text("WEB", &self.f.tag, rect(x, y, x + tag_w + 2.0, y + WEB_H), 0.75);
-                x += tag_w + FOOT_GAP;
-                for (i, (wt, iw)) in v.webs.iter().zip(&widths).enumerate() {
+                let mut x = mid(&rc) - web_row_w / 2.0;
+                self.text("WEB", &self.f.tag, rect(x, y, x + web_tag_w + 2.0, y + WEB_H), 0.75);
+                x += web_tag_w + FOOT_GAP;
+                for (i, (wt, iw)) in v.webs.iter().zip(&web_widths).enumerate() {
                     let a = if hov(Hit::Web(i)) { 1.0 } else { 0.9 };
                     self.circle(x + 10.0, y + WEB_H / 2.0, 10.0, web_color(wt.name));
                     self.plain(&initial(wt.name), &self.f.initial, rect(x, y, x + 20.0, y + WEB_H), white(1.0));
@@ -1265,22 +1370,15 @@ impl Ui {
                     x += iw + FOOT_GAP;
                 }
             }
-            y += WEB_H;
         }
-        y += FOOT_TOP;
 
         // 下の行: PCの状態 | ⚙ ⏻
-        let items: [(&str, &IDWriteTextFormat, Option<Hit>); 4] = [
-            (v.stats, &self.f.small, None),
-            ("|", &self.f.small, None),
-            ("\u{E713}", &self.f.icon_small, Some(Hit::Gear)),
-            ("\u{E7E8}", &self.f.icon_small, Some(Hit::Power)),
-        ];
-        let widths: Vec<f32> = items.iter().map(|(s, f, _)| self.measure(s, f)).collect();
-        let row_w: f32 = widths.iter().sum::<f32>() + FOOT_GAP * (items.len() - 1) as f32;
-        let mut x = (w - row_w) / 2.0;
+        let rc = place(Block::Foot, foot_t, foot_row_w, FOOT_H);
+        blocks.push((Block::Foot, rc));
+        let y = rc.top;
+        let mut x = mid(&rc) - foot_row_w / 2.0;
         let mut power_rect = rect(0.0, 0.0, 0.0, 0.0);
-        for ((s, f, hit), iw) in items.iter().zip(&widths) {
+        for ((s, f, hit), iw) in foot_items.iter().zip(&foot_widths) {
             let a = match hit {
                 Some(hh) if hov(*hh) || (*hh == Hit::Power && v.power_open) => 1.0,
                 _ => 0.9,
@@ -1297,8 +1395,10 @@ impl Ui {
         }
         // 電源の項目: ⏻ の右に縦並び、⏻ の高さから下へ
         if v.power_open {
-            let px = power_rect.right + 16.0;
-            let mut py = power_rect.top;
+            let items_w = POWER_ITEMS.iter().map(|n| self.measure(&format!("もう一度押すと{n}"), &self.f.small)).fold(0.0, f32::max) + 16.0;
+            let items_h = POWER_ITEMS.len() as f32 * (FOOT_H + 4.0) + 8.0;
+            let px = if power_rect.right + 16.0 + items_w > w { power_rect.left - 16.0 - items_w } else { power_rect.right + 16.0 };
+            let mut py = if power_rect.top + items_h > h { (power_rect.bottom - items_h).max(8.0) } else { power_rect.top };
             for (i, name) in POWER_ITEMS.iter().enumerate() {
                 if i == 4 {
                     // 「ランチャーを終了」は電源とは別物なので、少し離す
@@ -1319,6 +1419,10 @@ impl Ui {
             }
         }
 
+        if v.edit {
+            self.draw_edit(v, &blocks, &mut out);
+        }
+        out.blocks = blocks;
         if let Some(fv) = &v.folder {
             self.draw_folder(fv, v, &mut out);
         }
@@ -1361,15 +1465,22 @@ impl Ui {
     }
 
     /// 開いているウィンドウの段。1列で中央にそろえ、入りきらない分は省いて「+n」を出す
-    fn draw_wins(&self, v: &View, th: f32, y: f32, out: &mut DrawOut) {
+    /// 窓の段の大きさ: (並べる数, 段の幅, マスの高さ)
+    fn wins_geom(&self, v: &View, th: f32) -> (usize, f32, f32) {
         let w = self.size.0;
-        let tw = th * THUMB_RATIO;
-        let cw = tw + WIN_PAD * 2.0;
+        let cw = th * THUMB_RATIO + WIN_PAD * 2.0;
         let ch = th + WIN_PAD * 2.0 + WIN_TITLE_H;
         let per = (((w - 120.0 + WIN_GAP) / (cw + WIN_GAP)).floor() as usize).max(1);
         let n = v.wins.len().min(per);
         let row_w = n as f32 * cw + n.saturating_sub(1) as f32 * WIN_GAP;
-        let x0 = (w - row_w) / 2.0;
+        (n, row_w, ch)
+    }
+
+    fn draw_wins(&self, v: &View, th: f32, n: usize, x0: f32, y: f32, out: &mut DrawOut) {
+        let tw = th * THUMB_RATIO;
+        let cw = tw + WIN_PAD * 2.0;
+        let ch = th + WIN_PAD * 2.0 + WIN_TITLE_H;
+        let row_w = n as f32 * cw + n.saturating_sub(1) as f32 * WIN_GAP;
         // 縮小画面の上に別の箱(設定・フォルダー)が出ている時は、縮小画面を出さない(箱の上に重なってしまうため)
         let covered = v.settings.is_some() || v.folder.is_some();
         for (i, wt) in v.wins.iter().take(n).enumerate() {
@@ -1410,6 +1521,57 @@ impl Ui {
             let mx = x0 + row_w + 10.0;
             self.text(&more, &self.f.tag, rect(mx, y, mx + 40.0, y + ch), 0.8);
         }
+    }
+
+    /// 配置の編集: 塊ごとに枠と名前を出し、上に説明と「元に戻す」「完了」の帯を出す。
+    /// 押せる物は塊と帯だけにする(アプリを押しても起動しない)
+    fn draw_edit(&self, v: &View, blocks: &[(Block, D2D_RECT_F)], out: &mut DrawOut) {
+        let (w, h) = self.size;
+        let hov = |hit: Hit| v.hover == Some(hit);
+        out.hits.clear();
+        if v.edit_snap {
+            self.line(w / 2.0, 0.0, w / 2.0, h, 1.0, self.acc(0.9));
+        }
+        for (b, r) in blocks {
+            let r2 = rect(r.left - 10.0, r.top - 10.0, r.right + 10.0, r.bottom + 10.0);
+            let held = v.edit_drag == Some(*b);
+            let a = if held { 0.16 } else if hov(Hit::Block(*b)) { 0.10 } else { 0.05 };
+            self.fill_round(r2, 12.0, self.fg(a));
+            self.stroke_round(r2, 12.0, if held { self.acc(1.0) } else { self.fg(0.55) });
+            let label = b.label();
+            let lw = self.measure(label, &self.f.tag) + 4.0;
+            // 名前の札は枠の上。画面の上端に付けた時は枠の下に出す
+            let ly = if r2.top - 24.0 < 4.0 { r2.bottom + 2.0 } else { r2.top - 24.0 };
+            let lr = rect(r2.left, ly, r2.left + lw + 16.0, ly + 22.0);
+            self.fill_round(lr, 6.0, if held { self.acc(1.0) } else { self.panel(0.85) });
+            let c = if held { on_color(self.pal.accent) } else { self.fg(0.95) };
+            self.plain(label, &self.f.tag, rect(lr.left + 8.0, lr.top, lr.left + 8.0 + lw, lr.bottom), c);
+            out.hits.push((r2, Hit::Block(*b)));
+            out.hits.push((lr, Hit::Block(*b)));
+        }
+        // 上の帯
+        let msg = "動かしたい所をドラッグ。真ん中に近づけると吸い付きます";
+        let mw = self.measure(msg, &self.f.small) + 4.0;
+        let rw = self.measure("元に戻す", &self.f.tab) + 28.0;
+        let dw = self.measure("完了", &self.f.tab) + 36.0;
+        let total = mw + 20.0 + rw + 8.0 + dw;
+        let (bx, by) = ((w - total) / 2.0 - 16.0, 16.0);
+        let bar = rect(bx, by, bx + total + 32.0, by + 48.0);
+        self.fill_round(bar, 12.0, self.panel(0.94));
+        self.stroke_round(bar, 12.0, self.fg(0.12));
+        out.hits.push((bar, Hit::EditBar));
+        let mut x = bx + 16.0;
+        self.plain(msg, &self.f.small, rect(x, by, x + mw, by + 48.0), self.fg(0.9));
+        x += mw + 20.0;
+        let reset = rect(x, by + 10.0, x + rw, by + 38.0);
+        self.fill_round(reset, 6.0, self.fg(if hov(Hit::EditReset) { 0.20 } else { 0.10 }));
+        self.plain("元に戻す", &self.f.tab, reset, self.fg(0.95));
+        out.hits.push((reset, Hit::EditReset));
+        x += rw + 8.0;
+        let done = rect(x, by + 10.0, x + dw, by + 38.0);
+        self.fill_round(done, 6.0, self.acc(if hov(Hit::EditDone) { 0.8 } else { 1.0 }));
+        self.plain("完了", &self.f.tab, done, on_color(self.pal.accent));
+        out.hits.push((done, Hit::EditDone));
     }
 
     /// 開いたフォルダー: 真ん中に箱を出し、名前(押すと変えられる)と中のアプリを4列で並べる
@@ -1611,6 +1773,18 @@ impl Ui {
                 self.switch_row(label, on, enabled, row, hit, v, out);
                 cy += 38.0;
             }
+            // 画面の並びを変える(押すと設定を閉じて、配置の編集に入る)
+            let row = rect(lx - 8.0, cy, lr + 8.0, cy + 36.0);
+            if hov(Hit::ShellLayout) {
+                self.fill_round(row, 6.0, self.fg(0.06));
+            }
+            self.plain("時計・検索・アプリなどの場所を、ドラッグで自由に動かす", &self.f.row, rect(lx, row.top, lr - 90.0, row.bottom), self.fg(0.95));
+            let mid = (row.top + row.bottom) / 2.0;
+            let b = rect(lr - 72.0, mid - 13.0, lr, mid + 13.0);
+            self.fill_round(b, 6.0, self.acc(if hov(Hit::ShellLayout) { 0.8 } else { 1.0 }));
+            self.plain("動かす", &self.f.tab, b, on_color(self.pal.accent));
+            out.hits.push((row, Hit::ShellLayout));
+            cy += 38.0;
             cy += 6.0;
             for line in [
                 "アイコンとタスクバーは Windows の標準の切り替えです。ランチャーを止めても、そのまま残ります。",

@@ -48,7 +48,7 @@ use windows::core::*;
 
 use apps::{App, Icon};
 use config::{Config, Web, is_folder};
-use ui::{Field, FolderView, Hit, Row, SettingsView, Tile, View, WebTile, WinTile};
+use ui::{Block, Field, FolderView, Hit, Row, SettingsView, Tile, View, WebTile, WinTile};
 
 /// マウスの状態を見る間隔(ミリ秒)。デスクトップが前面の時だけ動く。
 const POLL_MS: u32 = 10;
@@ -117,6 +117,18 @@ struct SetState {
     target: usize,
     hsv: (f32, f32, f32),
 }
+
+/// 配置の編集中の状態
+#[derive(Default)]
+struct EditState {
+    /// つかんでいる塊、つかんだ所と塊の(真ん中, 上端)のずれ、つかむ前の置き場所(Esc で戻す)
+    drag: Option<(Block, f32, f32, Option<(f32, f32)>)>,
+    /// 真ん中の線に吸い付いている
+    snap: bool,
+}
+
+/// 真ん中の線に吸い付く近さ(DIP)
+const SNAP_DIP: f32 = 16.0;
 
 impl SetState {
     fn new(tab: usize) -> SetState {
@@ -204,6 +216,10 @@ struct State {
     alt_pending: bool,
     /// 前回描いた縮小画面の場所(DIP)
     thumb_rects: Vec<(D2D_RECT_F, usize)>,
+    /// 配置の編集中なら、その状態。前回描いた塊の場所と、画面の大きさ(DIP)
+    edit: Option<EditState>,
+    block_rects: Vec<(Block, D2D_RECT_F)>,
+    screen_dip: (f32, f32),
 }
 
 thread_local! {
@@ -263,6 +279,9 @@ thread_local! {
         alt_mode: false,
         alt_pending: false,
         thumb_rects: Vec::new(),
+        edit: None,
+        block_rects: Vec::new(),
+        screen_dip: (0.0, 0.0),
     });
     static UI: RefCell<Option<ui::Ui>> = const { RefCell::new(None) };
 }
@@ -903,6 +922,9 @@ fn finish_hide(hwnd: HWND, why: &str) {
         s.thumb_rects.clear();
         s.alt_mode = false;
         s.alt_pending = false;
+        if s.edit.take().is_some() {
+            s.config.save();
+        }
         // アイコンは、画面に並べるアプリの物だけ残す(メモリを小さく保つため)
         let px = main_px(s.dpi);
         let keep: HashSet<String> = s.config.shown_apps().into_iter().collect();
@@ -1310,6 +1332,10 @@ fn redraw(hwnd: HWND) {
             pal: palette(s),
             wins: s.wins.iter().map(|e| WinTile { title: &e.title, icon: e.icon.as_ref(), aspect: e.aspect, iconic: e.iconic }).collect(),
             win_sel: s.win_sel,
+            place: Block::ALL.map(|b| s.config.place.get(b.key()).copied()),
+            edit: s.edit.is_some(),
+            edit_drag: s.edit.as_ref().and_then(|e| e.drag.map(|d| d.0)),
+            edit_snap: s.edit.as_ref().is_some_and(|e| e.snap),
         };
         UI.with(|u| u.borrow_mut().as_mut().map(|ui| (ui.draw(&view), ui.dpi()))).map(|(out, dpi)| (out, dpi, shown, web_idx, row_ids, folder_ids, need))
     });
@@ -1337,11 +1363,80 @@ fn redraw(hwnd: HWND) {
         s.app_scroll = s.app_scroll.min(out.app_rows.saturating_sub(ui::MAX_ROWS));
         s.pick_rects = out.pick;
         s.thumb_rects = out.thumbs;
+        s.block_rects = out.blocks;
+        s.screen_dip = out.screen;
     });
     sync_thumbs(hwnd);
 }
 
 // ───────── アプリの並べ替え(長押しでつかむ) ─────────
+
+// ───────── 配置の編集(塊をドラッグで動かす) ─────────
+
+/// 配置の編集を終える(場所は動かすたびに保存済み)
+fn end_edit() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.edit.take().is_some() {
+            s.config.save();
+        }
+    });
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    log("配置の編集を終えた");
+}
+
+fn edit_click(hwnd: HWND, hit: Option<Hit>, x: f32, y: f32) {
+    match hit {
+        Some(Hit::EditDone) => end_edit(),
+        Some(Hit::EditReset) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.config.place.clear();
+            s.config.save();
+            log("配置を元に戻した");
+        }),
+        Some(Hit::Block(b)) => {
+            STATE.with(|st| {
+                let mut guard = st.borrow_mut();
+                let s: &mut State = &mut guard;
+                let Some(r) = s.block_rects.iter().find(|(k, _)| *k == b).map(|(_, r)| *r) else { return };
+                let before = s.config.place.get(b.key()).copied();
+                if let Some(e) = s.edit.as_mut() {
+                    // つかんだ所と、塊の(真ん中, 上端)のずれ。動かしている間はこのずれを保つ
+                    e.drag = Some((b, x - (r.left + r.right) / 2.0, y - r.top, before));
+                }
+            });
+            unsafe { SetCapture(hwnd) };
+        }
+        _ => {}
+    }
+    redraw(hwnd);
+}
+
+/// つかんだ塊を動かす。置き場所は画面に対する割合で持つ(解像度が変わっても同じ辺りに出る)
+fn edit_move(hwnd: HWND, x: f32, y: f32) {
+    STATE.with(|st| {
+        let mut guard = st.borrow_mut();
+        let s: &mut State = &mut guard;
+        let (w, h) = s.screen_dip;
+        let Some(e) = s.edit.as_mut() else { return };
+        let Some((b, dx, dy, _)) = e.drag else { return };
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let (bw, bh) = s.block_rects.iter().find(|(k, _)| *k == b).map(|(_, r)| (r.right - r.left, r.bottom - r.top)).unwrap_or((0.0, 0.0));
+        let m = 8.0;
+        let mut cx = (x - dx).clamp(m + bw / 2.0, (w - m - bw / 2.0).max(m + bw / 2.0));
+        let top = (y - dy).clamp(m, (h - m - bh).max(m));
+        e.snap = (cx - w / 2.0).abs() < SNAP_DIP;
+        if e.snap {
+            cx = w / 2.0;
+        }
+        s.config.place.insert(b.key().to_string(), (cx / w, top / h));
+    });
+    redraw(hwnd);
+}
 
 /// つかむ(並べ替えは、検索していない時だけ)
 fn begin_drag(hwnd: HWND, x: f32, y: f32) {
@@ -1458,6 +1553,26 @@ fn commit_order(s: &mut State, mut order: Vec<String>) {
 
 /// 離した: 並べ替え中なら確定して保存(フォルダー作り・フォルダーから出すも)、そうでなければ押した物を起動か開く
 fn on_button_up(hwnd: HWND) {
+    // 塊を動かし終えたら保存
+    let dropped = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let d = s.edit.as_mut().and_then(|e| {
+            e.snap = false;
+            e.drag.take()
+        });
+        if let Some((b, ..)) = d {
+            s.config.save();
+            let at = s.config.place.get(b.key()).copied();
+            log(&format!("塊を動かした: {} → {:?}", b.key(), at));
+        }
+        d.is_some()
+    });
+    if dropped {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        return redraw(hwnd);
+    }
     // 色選びのドラッグを終えたら保存(動かしている間は書かない)
     if STATE.with(|s| s.borrow_mut().pick_drag.take()).is_some() {
         unsafe {
@@ -1780,6 +1895,9 @@ fn add_web() {
 
 fn on_click(hwnd: HWND, x: f32, y: f32) {
     let hit = hit_at(x, y);
+    if STATE.with(|s| s.borrow().edit.is_some()) {
+        return edit_click(hwnd, hit, x, y);
+    }
     // Alt+Tab で開いている時に、窓以外(検索欄・⚙・⏻・アプリなど)を押したら、ランチャーを固定する
     // (Alt を離しても切り替えず、閉じない)
     if hit.is_some_and(|h| !matches!(h, Hit::Win(_))) && STATE.with(|s| s.borrow().alt_mode) {
@@ -1859,6 +1977,19 @@ fn on_click(hwnd: HWND, x: f32, y: f32) {
             s.focus = Field::SetSearch;
         }),
         Some(Hit::SetOutside) | Some(Hit::SetClose) => close_settings(),
+        Some(Hit::ShellLayout) => {
+            close_settings();
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.power_open = false;
+                s.power_armed = None;
+                s.hover = None;
+                s.edit = Some(EditState::default());
+            });
+            log("配置の編集を始めた");
+        }
+        // 配置の編集中の物は edit_click で扱う
+        Some(Hit::Block(_) | Hit::EditBar | Hit::EditReset | Hit::EditDone) => {}
         Some(Hit::SetBox) => {}
         Some(Hit::FolderOutside) => close_folder(),
         Some(Hit::FolderBox) => STATE.with(|s| {
@@ -2003,6 +2134,9 @@ fn on_click(hwnd: HWND, x: f32, y: f32) {
 }
 
 fn on_mouse_move(hwnd: HWND, x: f32, y: f32) {
+    if STATE.with(|s| s.borrow().edit.as_ref().is_some_and(|e| e.drag.is_some())) {
+        return edit_move(hwnd, x, y);
+    }
     if let Some(h) = STATE.with(|s| s.borrow().pick_drag) {
         pick_at(h, x, y);
         return redraw(hwnd);
@@ -2239,6 +2373,34 @@ fn on_char(hwnd: HWND, unit: u16) {
 }
 
 fn on_escape(hwnd: HWND) {
+    // 配置の編集中: つかんでいれば元の場所に戻す。つかんでいなければ編集を終える
+    if STATE.with(|s| s.borrow().edit.is_some()) {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let drag = s.edit.as_mut().and_then(|e| {
+                e.snap = false;
+                e.drag.take()
+            });
+            match drag {
+                Some((b, _, _, before)) => match before {
+                    Some(p) => {
+                        s.config.place.insert(b.key().to_string(), p);
+                    }
+                    None => {
+                        s.config.place.remove(b.key());
+                    }
+                },
+                None => {
+                    s.edit = None;
+                    s.config.save();
+                }
+            }
+        });
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        return redraw(hwnd);
+    }
     // 並べ替え中なら、やめて元の並びに戻す
     let was_dragging = STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -2409,7 +2571,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            if STATE.with(|s| s.borrow().settings.is_some()) {
+            if STATE.with(|s| s.borrow().edit.is_some()) {
+                end_edit();
+                redraw(hwnd);
+            } else if STATE.with(|s| s.borrow().settings.is_some()) {
                 close_settings();
                 redraw(hwnd);
             } else {
@@ -2469,7 +2634,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
             let (hand, dragging) = STATE.with(|s| {
                 let s = s.borrow();
-                (s.hover.is_some_and(|h| h.clickable()), s.drag.is_some())
+                let block = s.edit.is_some() && matches!(s.hover, Some(Hit::Block(_)));
+                (s.hover.is_some_and(|h| h.clickable()), s.drag.is_some() || block || s.edit.as_ref().is_some_and(|e| e.drag.is_some()))
             });
             let cur = if dragging {
                 IDC_SIZEALL

@@ -96,6 +96,10 @@ pub struct Config {
     /// Alt+Tab でランチャーを開かない(既定は開く)
     #[serde(default)]
     pub alt_tab_off: bool,
+    /// 動かした塊の置き場所: 塊の名前(clock / search / wins / apps / web / foot)→
+    /// (真ん中の x, 上端の y) を画面の幅・高さに対する割合(0〜1)で。無い塊は既定の並び
+    #[serde(default)]
+    pub place: BTreeMap<String, (f32, f32)>,
 }
 
 pub fn now() -> u64 {
