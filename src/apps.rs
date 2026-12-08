@@ -77,6 +77,23 @@ pub fn icon(id: &str, px: u32) -> Option<Icon> {
     }
 }
 
+/// HICON(窓のアイコン)を画像にする。HICON 自体は借り物なので消さない
+pub fn icon_from_hicon(h: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Icon> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(h, &mut info).ok()?;
+        let icon = if info.hbmColor.is_invalid() { None } else { bitmap_pixels(info.hbmColor) };
+        if !info.hbmColor.is_invalid() {
+            let _ = DeleteObject(info.hbmColor);
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(info.hbmMask);
+        }
+        icon
+    }
+}
+
 /// HBITMAP の中身を、上から下の並びの BGRA(乗算済みアルファ)で取り出す
 unsafe fn bitmap_pixels(hbm: HBITMAP) -> Option<Icon> {
     unsafe {

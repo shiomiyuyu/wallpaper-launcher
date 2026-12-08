@@ -21,6 +21,7 @@ mod config;
 mod power;
 mod shell;
 mod stats;
+mod switcher;
 mod ui;
 
 use std::cell::RefCell;
@@ -47,7 +48,7 @@ use windows::core::*;
 
 use apps::{App, Icon};
 use config::{Config, Web, is_folder};
-use ui::{Field, FolderView, Hit, Row, SettingsView, Tile, View, WebTile};
+use ui::{Field, FolderView, Hit, Row, SettingsView, Tile, View, WebTile, WinTile};
 
 /// マウスの状態を見る間隔(ミリ秒)。デスクトップが前面の時だけ動く。
 const POLL_MS: u32 = 10;
@@ -71,6 +72,13 @@ const TIMER_MOTION: usize = 6;
 /// デスクトップが前面になっても「前面が変わった」通知が来ないことがある(推測)ため
 const TIMER_WATCH: usize = 7;
 const WATCH_MS: u32 = 250;
+/// Alt+Tab: すぐ離した時はランチャーを出さずに直前の窓へ切り替える(Windows 標準と同じ)。
+/// 押したままこれだけたったら出す(ミリ秒)
+const TIMER_ALTSHOW: usize = 8;
+const ALTSHOW_MS: u32 = 120;
+/// Alt+Tab の途中、Alt を離した知らせを取りこぼしていないか見張る(ミリ秒)
+const TIMER_ALTWATCH: usize = 9;
+const ALTWATCH_MS: u32 = 50;
 const MOTION_MS: f32 = 220.0;
 const MOTION_RISE: f32 = 28.0;
 /// 閉じる動きの長さ(開くより少し短く)と、沈む量(DIP)
@@ -188,6 +196,14 @@ struct State {
     /// 色タブで、ドラッグしている所(色の四角・色相の帯・濃さの帯)と、その場所
     pick_drag: Option<Hit>,
     pick_rects: [D2D_RECT_F; 3],
+    /// 開いているウィンドウ(開いた時に読む)と、選んでいる物
+    wins: Vec<switcher::WinEntry>,
+    win_sel: Option<usize>,
+    /// Alt+Tab で操作中(Alt を離すと選んだ窓へ切り替える)と、まだランチャーを出していない(すぐ離せば直前の窓へ)
+    alt_mode: bool,
+    alt_pending: bool,
+    /// 前回描いた縮小画面の場所(DIP)
+    thumb_rects: Vec<(D2D_RECT_F, usize)>,
 }
 
 thread_local! {
@@ -242,6 +258,11 @@ thread_local! {
         closing: None,
         pick_drag: None,
         pick_rects: [D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }; 3],
+        wins: Vec::new(),
+        win_sel: None,
+        alt_mode: false,
+        alt_pending: false,
+        thumb_rects: Vec::new(),
     });
     static UI: RefCell<Option<ui::Ui>> = const { RefCell::new(None) };
 }
@@ -543,6 +564,10 @@ fn show_launcher(pt: POINT, clicked_at: Instant) {
     if STATE.with(|s| s.borrow().closing.is_some()) {
         finish_hide(hwnd, "開き直し");
     }
+    // 開いているウィンドウを読む(Alt+Tab で開く時は、押した時に読んだ物を使う)
+    if !STATE.with(|s| s.borrow().alt_mode) {
+        load_wins(hwnd, None);
+    }
     unsafe {
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -678,6 +703,7 @@ fn motion_step(hwnd: HWND) {
                 ui.present();
             }
         });
+        thumbs_opacity();
         STATE.with(|s| s.borrow_mut().motion_frames += 1);
         if t >= 1.0 {
             let frames = STATE.with(|s| std::mem::take(&mut s.borrow_mut().motion_frames));
@@ -702,6 +728,7 @@ fn motion_step(hwnd: HWND) {
             ui.present();
         }
     });
+    thumbs_opacity();
     if t >= 1.0 {
         let frames = STATE.with(|s| {
             let mut s = s.borrow_mut();
@@ -778,12 +805,211 @@ fn finish_hide(hwnd: HWND, why: &str) {
         s.drag_out = false;
         s.app_scroll = 0;
         s.wheel_acc = 0;
+        switcher::release(&mut s.wins);
+        s.wins.clear();
+        s.win_sel = None;
+        s.thumb_rects.clear();
+        s.alt_mode = false;
+        s.alt_pending = false;
         // アイコンは、画面に並べるアプリの物だけ残す(メモリを小さく保つため)
         let px = main_px(s.dpi);
         let keep: HashSet<String> = s.config.shown_apps().into_iter().collect();
         s.icons.retain(|(id, p), _| *p == px && keep.contains(id));
     });
     log(&format!("隠す({why})"));
+}
+
+// ───────── ウィンドウの切り替え ─────────
+
+/// 開いているウィンドウを読み直す。sel は最初に選んでおく物
+fn load_wins(hwnd: HWND, sel: Option<usize>) {
+    // 撮影テスト用: 窓の段を出さない(座標を決め打ちしているテストのため)
+    let list = if std::env::var("WL_TEST_NOWINS").is_ok() { Vec::new() } else { switcher::list(hwnd) };
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        switcher::release(&mut s.wins);
+        s.win_sel = sel.filter(|_| !list.is_empty()).map(|i| i.min(list.len() - 1));
+        s.wins = list;
+        s.thumb_rects.clear();
+    });
+}
+
+/// 描いた場所に縮小画面を重ねる(上に箱が出ている時などは隠す)
+fn sync_thumbs(hwnd: HWND) {
+    let (fade, scale) = UI.with(|u| u.borrow().as_ref().map(|ui| (ui.motion().0, ui.dpi() / 96.0))).unwrap_or((255, 1.0));
+    STATE.with(|st| {
+        let mut guard = st.borrow_mut();
+        let s: &mut State = &mut guard;
+        let shown: HashMap<usize, D2D_RECT_F> = s.thumb_rects.iter().map(|(r, i)| (*i, *r)).collect();
+        for (i, e) in s.wins.iter_mut().enumerate() {
+            match shown.get(&i) {
+                Some(r) => {
+                    let px = RECT {
+                        left: (r.left * scale).round() as i32,
+                        top: (r.top * scale).round() as i32,
+                        right: (r.right * scale).round() as i32,
+                        bottom: (r.bottom * scale).round() as i32,
+                    };
+                    switcher::show_thumb(hwnd, e, px, fade);
+                }
+                None => switcher::hide_thumb(e),
+            }
+        }
+    });
+}
+
+/// 開く・閉じる動きに合わせて、縮小画面の濃さを変える
+fn thumbs_opacity() {
+    let Some(fade) = UI.with(|u| u.borrow().as_ref().map(|ui| ui.motion().0)) else { return };
+    STATE.with(|s| {
+        for e in s.borrow().wins.iter() {
+            switcher::set_thumb_opacity(e, fade);
+        }
+    });
+}
+
+/// 窓を選んで切り替える(ランチャーは閉じる)
+fn choose_win(hwnd: HWND, i: usize, how: &str) {
+    switcher::reset_active();
+    let (target, title, shown) = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.alt_mode = false;
+        let shown = !std::mem::take(&mut s.alt_pending);
+        let e = s.wins.get(i);
+        (e.map(|e| e.hwnd), e.map(|e| e.title.clone()).unwrap_or_default(), shown)
+    });
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_ALTSHOW);
+        let _ = KillTimer(hwnd, TIMER_ALTWATCH);
+    }
+    if shown {
+        hide_launcher(hwnd, "切り替え");
+    } else {
+        // ランチャーを出す前に離した: 読んだ一覧を片付けるだけ
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            switcher::release(&mut s.wins);
+            s.wins.clear();
+            s.win_sel = None;
+        });
+    }
+    let Some(target) = target else { return };
+    let t = Instant::now();
+    let ok = switcher::switch_to(target);
+    log(&format!("切り替え({how}): 「{title}」へ {}({:.1} ms)", if ok { "前に出た" } else { "前に出なかった" }, ms(t)));
+}
+
+/// Alt+Tab(back = Shift つき)。1回目は窓を読んで「直前の窓」を選び、少し待ってからランチャーを出す。
+/// ランチャーが出ている時は選びを動かす
+fn on_alttab(hwnd: HWND, back: bool) {
+    if STATE.with(|s| s.borrow().closing.is_some()) {
+        finish_hide(hwnd, "開き直し");
+    }
+    let (visible, active) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.visible, s.alt_mode)
+    });
+    if !visible && !active {
+        load_wins(hwnd, None);
+        let fg = unsafe { GetForegroundWindow() };
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let n = s.wins.len();
+            // 先頭が今の前面の窓なら、2番目(直前の窓)を選ぶ。そうでなければ(デスクトップ・ゲームの全画面など)先頭
+            let first_is_fg = s.wins.first().is_some_and(|e| e.hwnd == fg);
+            s.win_sel = if n == 0 {
+                None
+            } else if back {
+                Some(n - 1)
+            } else if first_is_fg && n > 1 {
+                Some(1)
+            } else {
+                Some(0)
+            };
+            s.alt_mode = true;
+            s.alt_pending = true;
+        });
+        log(&format!("Alt+Tab: 前面は {} / 窓 {} 個", class_name(fg), STATE.with(|s| s.borrow().wins.len())));
+        unsafe {
+            SetTimer(hwnd, TIMER_ALTSHOW, ALTSHOW_MS, None);
+            SetTimer(hwnd, TIMER_ALTWATCH, ALTWATCH_MS, None);
+        }
+        return;
+    }
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let n = s.wins.len();
+        if n > 0 {
+            s.win_sel = Some(match s.win_sel {
+                None if back => n - 1,
+                None => 0,
+                Some(i) if back => (i + n - 1) % n,
+                Some(i) => (i + 1) % n,
+            });
+        }
+        s.alt_mode = true;
+    });
+    unsafe {
+        SetTimer(hwnd, TIMER_ALTWATCH, ALTWATCH_MS, None);
+    }
+    if visible {
+        redraw(hwnd);
+    }
+}
+
+/// Alt を離した: 選んでいる窓へ切り替える
+fn on_altup(hwnd: HWND) {
+    let (active, sel) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.alt_mode, s.win_sel)
+    });
+    if !active {
+        return;
+    }
+    match sel {
+        Some(i) => choose_win(hwnd, i, "Alt+Tab"),
+        None => {
+            // 窓が1つも無い: 出しているランチャーはそのまま(アプリを選べるように)
+            STATE.with(|s| s.borrow_mut().alt_mode = false);
+            if STATE.with(|s| std::mem::take(&mut s.borrow_mut().alt_pending)) {
+                show_launcher(cursor_pos(), Instant::now());
+            }
+        }
+    }
+}
+
+/// Alt+Tab の途中をやめて、ランチャーを開いたままにする(文字を打てるように前面にする)
+fn pin_launcher(hwnd: HWND) {
+    switcher::reset_active();
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.alt_mode = false;
+        s.alt_pending = false;
+    });
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_ALTSHOW);
+        let _ = KillTimer(hwnd, TIMER_ALTWATCH);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+    }
+    log("Alt+Tab の途中でクリック → ランチャーを固定");
+}
+
+/// Alt を押したまま Esc: 何もせずにやめる
+fn on_altesc(hwnd: HWND) {
+    let shown = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.alt_mode = false;
+        !std::mem::take(&mut s.alt_pending)
+    });
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_ALTSHOW);
+        let _ = KillTimer(hwnd, TIMER_ALTWATCH);
+    }
+    if shown {
+        hide_launcher(hwnd, "Alt+Esc");
+    }
+    log("Alt+Tab をやめた(Esc)");
 }
 
 // ───────── 描く ─────────
@@ -949,6 +1175,7 @@ fn redraw(hwnd: HWND) {
                         icons_hidden: shell::icons_visible() == Some(false),
                         autohide: shell::taskbar_autohide(),
                         power_confirm: !s.config.power_no_confirm,
+                        alt_tab: !s.config.alt_tab_off,
                     }
                 } else {
                     ui::ScreenView::default()
@@ -982,6 +1209,8 @@ fn redraw(hwnd: HWND) {
             merge: s.merge.filter(|m| m.1).map(|m| m.0),
             folder,
             pal: palette(s),
+            wins: s.wins.iter().map(|e| WinTile { title: &e.title, icon: e.icon.as_ref(), aspect: e.aspect, iconic: e.iconic }).collect(),
+            win_sel: s.win_sel,
         };
         UI.with(|u| u.borrow_mut().as_mut().map(|ui| (ui.draw(&view), ui.dpi()))).map(|(out, dpi)| (out, dpi, shown, web_idx, row_ids, folder_ids, need))
     });
@@ -1008,7 +1237,9 @@ fn redraw(hwnd: HWND) {
         s.app_rows = out.app_rows;
         s.app_scroll = s.app_scroll.min(out.app_rows.saturating_sub(ui::MAX_ROWS));
         s.pick_rects = out.pick;
+        s.thumb_rects = out.thumbs;
     });
+    sync_thumbs(hwnd);
 }
 
 // ───────── アプリの並べ替え(長押しでつかむ) ─────────
@@ -1450,6 +1681,11 @@ fn add_web() {
 
 fn on_click(hwnd: HWND, x: f32, y: f32) {
     let hit = hit_at(x, y);
+    // Alt+Tab で開いている時に、窓以外(検索欄・⚙・⏻・アプリなど)を押したら、ランチャーを固定する
+    // (Alt を離しても切り替えず、閉じない)
+    if hit.is_some_and(|h| !matches!(h, Hit::Win(_))) && STATE.with(|s| s.borrow().alt_mode) {
+        pin_launcher(hwnd);
+    }
     let power_was_open = STATE.with(|s| s.borrow().power_open);
     // 電源の項目を開いている時は、項目以外を押したら閉じるだけ
     if power_was_open && !matches!(hit, Some(Hit::PowerItem(_)) | Some(Hit::Power)) {
@@ -1576,6 +1812,25 @@ fn on_click(hwnd: HWND, x: f32, y: f32) {
             let on = !shell::autostart_enabled();
             let ok = shell::set_autostart(on);
             log(&format!("パソコンを立ち上げた時に起動: {on}({})", if ok { "できた" } else { "失敗" }));
+        }
+        Some(Hit::Win(i)) => {
+            choose_win(hwnd, i, "クリック");
+            return;
+        }
+        Some(Hit::Search) => STATE.with(|s| s.borrow_mut().focus = Field::Main),
+        Some(Hit::ShellAltTab) => {
+            let on = STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.config.alt_tab_off = !s.config.alt_tab_off;
+                s.config.save();
+                !s.config.alt_tab_off
+            });
+            if on {
+                switcher::start_hook(hwnd);
+            } else {
+                switcher::stop_hook();
+            }
+            log(&format!("Alt+Tab でランチャーを開く: {on}(横取り {})", if switcher::hook_running() { "動いている" } else { "止まっている" }));
         }
         Some(Hit::ShellConfirm) => STATE.with(|s| {
             let mut s = s.borrow_mut();
@@ -1973,6 +2228,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_results(hwnd);
             LRESULT(0)
         }
+        switcher::WM_APP_ALTTAB => {
+            on_alttab(hwnd, wp.0 == 1);
+            LRESULT(0)
+        }
+        switcher::WM_APP_ALTUP => {
+            on_altup(hwnd);
+            LRESULT(0)
+        }
+        switcher::WM_APP_ALTESC => {
+            on_altesc(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ALTSHOW => {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_ALTSHOW);
+            }
+            let pending = STATE.with(|s| std::mem::take(&mut s.borrow_mut().alt_pending));
+            if pending {
+                show_launcher(cursor_pos(), Instant::now());
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ALTWATCH => {
+            if !STATE.with(|s| s.borrow().alt_mode) {
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_ALTWATCH);
+                }
+            } else if !switcher::alt_down() {
+                log("Alt を離した知らせが来なかったので、見張りで気づいた");
+                switcher::reset_active();
+                on_altup(hwnd);
+            }
+            LRESULT(0)
+        }
         // 透明な窓の中身は UpdateLayeredWindow で渡すので、WM_PAINT では描かない
         // (ValidateRect だと WM_PAINT が止まらず届き続けたことがあったので、正式な BeginPaint/EndPaint で受ける)
         WM_PAINT => {
@@ -1984,6 +2273,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        // Alt を離した時にメニューの操作に入らない(Alt+Tab の後に、次のキーが吸われないように)
+        WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_KEYMENU => LRESULT(0),
         WM_LBUTTONDOWN => {
             let (x, y) = to_dip(lp);
             on_click(hwnd, x, y);
@@ -2214,6 +2505,12 @@ fn main() -> Result<()> {
             ));
         }
         SetTimer(hwnd, TIMER_WATCH, WATCH_MS, None);
+        // Alt+Tab の横取り(設定でオフにできる)。テストの起動では、常駐中のランチャーとぶつからないよう付けない
+        let test_run = std::env::vars().any(|(k, _)| k.starts_with("WL_")) && std::env::var("WL_TEST_ALTTAB").is_err();
+        if !test_run && !STATE.with(|s| s.borrow().config.alt_tab_off) {
+            switcher::start_hook(hwnd);
+            log(&format!("Alt+Tab の横取り: {}", if switcher::hook_running() { "始めた" } else { "始められなかった" }));
+        }
         // 1回目の表示を速くする下ごしらえ(裏のスレッドで書体を読み込んでおく)
         std::thread::spawn(|| {
             let t = Instant::now();
@@ -2258,6 +2555,7 @@ fn main() -> Result<()> {
             DispatchMessageW(&msg);
         }
         let _ = UnhookWinEvent(hook);
+        switcher::stop_hook();
     }
     Ok(())
 }

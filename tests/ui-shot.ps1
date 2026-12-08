@@ -64,6 +64,8 @@ switch ($Mode) {
   'folderopen' { $env:WL_TEST_FOLDER = 'folder:2' }
 }
 $log = Join-Path $dir 'log.txt'
+# 座標を決め打ちしているテストは、窓の段を出さない
+if ($Mode -in 'drag','merge') { $env:WL_TEST_NOWINS = '1' }
 $p = Start-Process $exe -PassThru -WindowStyle Hidden -RedirectStandardOutput $log
 Start-Sleep -Milliseconds 4500
 $h = [US]::FindWindow('WallpaperLauncher', [NullString]::Value)
@@ -150,6 +152,6 @@ if ($Mode -eq 'close') {
   Write-Output "閉じた後に見えているか: $([US]::IsWindowVisible($h))"
 }
 if (-not $p.HasExited) { Stop-Process $p }
-foreach ($v in 'WL_SHOW_ON_START','WL_SHOW_DELAY','WL_TEST_SEARCH','WL_TEST_POWER','WL_TEST_SETTINGS','WL_TEST_FOLDER','WL_TEST_BRIGHT','WL_TEST_POWER_DRY') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+foreach ($v in 'WL_TEST_NOWINS','WL_SHOW_ON_START','WL_SHOW_DELAY','WL_TEST_SEARCH','WL_TEST_POWER','WL_TEST_SETTINGS','WL_TEST_FOLDER','WL_TEST_BRIGHT','WL_TEST_POWER_DRY') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 Write-Output "→ $Out"
 Get-Content $log

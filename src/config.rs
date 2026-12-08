@@ -93,6 +93,9 @@ pub struct Config {
     /// 再起動とシャットダウンを確認なしですぐ実行する(既定は確認する)
     #[serde(default)]
     pub power_no_confirm: bool,
+    /// Alt+Tab でランチャーを開かない(既定は開く)
+    #[serde(default)]
+    pub alt_tab_off: bool,
 }
 
 pub fn now() -> u64 {

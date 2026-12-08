@@ -48,6 +48,14 @@ const WEB_H: f32 = 24.0;
 const FOOT_TOP: f32 = 34.0;
 const FOOT_H: f32 = 24.0;
 const FOOT_GAP: f32 = 22.0;
+/// 開いているウィンドウの段: 縮小画面の高さ(画面が低い・数が多い時は縮める)、横長の比、マスの余白、マスの間、題名の高さ、段の下の間
+const THUMB_H: f32 = 120.0;
+const THUMB_MIN_H: f32 = 60.0;
+const THUMB_RATIO: f32 = 1.6;
+const WIN_PAD: f32 = 8.0;
+const WIN_GAP: f32 = 16.0;
+const WIN_TITLE_H: f32 = 22.0;
+const WINS_BOTTOM: f32 = 26.0;
 /// 設定画面
 const BOX_W: f32 = 640.0;
 pub const ROW_H: f32 = 44.0;
@@ -106,6 +114,12 @@ pub enum Hit {
     /// 画面タブ: パソコンを立ち上げた時に起動する・再起動とシャットダウンの前に確認する
     ShellAutostart,
     ShellConfirm,
+    /// 画面タブ: Alt+Tab でランチャーを開く
+    ShellAltTab,
+    /// 開いているウィンドウ(縮小画面の段)
+    Win(usize),
+    /// 検索欄
+    Search,
 }
 
 impl Hit {
@@ -208,6 +222,17 @@ pub struct ScreenView {
     pub icons_hidden: bool,
     pub autohide: bool,
     pub power_confirm: bool,
+    pub alt_tab: bool,
+}
+
+/// 開いているウィンドウ1つ(縮小画面そのものは DWM が窓の上に重ねて描く。ここでは枠・題名・最小化中の代わりの絵だけ)
+pub struct WinTile<'a> {
+    pub title: &'a str,
+    pub icon: Option<&'a Icon>,
+    /// 横 ÷ 縦(縮小画面を縦横比を保って収めるため)
+    pub aspect: f32,
+    /// 最小化中(DWM の縮小画面に中身が映らないので、アイコンで代わりにする)
+    pub iconic: bool,
 }
 
 pub struct View<'a> {
@@ -236,6 +261,9 @@ pub struct View<'a> {
     pub merge: Option<usize>,
     pub folder: Option<FolderView<'a>>,
     pub pal: Palette,
+    /// 開いているウィンドウ(先頭が、開く直前に一番前にあった物)と、選んでいる物
+    pub wins: Vec<WinTile<'a>>,
+    pub win_sel: Option<usize>,
 }
 
 pub struct DrawOut {
@@ -257,6 +285,8 @@ pub struct DrawOut {
     pub folder_tiles: Vec<(D2D_RECT_F, D2D_RECT_F, usize)>,
     /// 色タブの、色の四角・色相の帯・濃さの帯(ドラッグで色を決めるのに使う)
     pub pick: [D2D_RECT_F; 3],
+    /// 縮小画面を重ねる場所(DIP)と、wins の何番目か。最小化中の物と、上に箱が出ている時は入れない
+    pub thumbs: Vec<(D2D_RECT_F, usize)>,
 }
 
 /// 大きいフォルダーの箱の一辺(DIP)
@@ -328,6 +358,7 @@ struct Formats {
     icon: IDWriteTextFormat,
     icon_small: IDWriteTextFormat,
     label: IDWriteTextFormat,
+    wtitle: IDWriteTextFormat,
     badge: IDWriteTextFormat,
     web: IDWriteTextFormat,
     tag: IDWriteTextFormat,
@@ -615,6 +646,7 @@ impl Ui {
                 icon: fmt(ICON_FONT, NORMAL, 17.0, true, true, false)?,
                 icon_small: fmt(ICON_FONT, NORMAL, 16.0, true, true, false)?,
                 label: fmt(TEXT_FONT, MEDIUM, 14.0, true, true, true)?,
+                wtitle: fmt(TEXT_FONT, MEDIUM, 13.5, false, true, true)?,
                 badge: fmt(TEXT_FONT, BOLD, 10.0, true, true, false)?,
                 web: fmt(TEXT_FONT, MEDIUM, 15.0, false, true, false)?,
                 tag: fmt(TEXT_FONT, SEMI, 12.5, false, true, false)?,
@@ -1050,6 +1082,7 @@ impl Ui {
             tiles: Vec::new(),
             folder_tiles: Vec::new(),
             pick: [rect(0.0, 0.0, 0.0, 0.0); 3],
+            thumbs: Vec::new(),
         };
         self.pal = v.pal;
         let Some(rt) = self.rt.clone() else { return out };
@@ -1071,7 +1104,19 @@ impl Ui {
             if r == 0 { APPS_MIN_H } else { (r as f32 * TILE_H + (r - 1) as f32 * TILE_GAP_Y).max(APPS_MIN_H) }
         };
         let web_h = if v.webs.is_empty() && v.all_webs.is_empty() { 0.0 } else { WEB_TOP + WEB_H };
-        let total = CLOCK_H + DATE_GAP + DATE_H + SEARCH_TOP + SEARCH_H + SEARCH_BOTTOM + apps_h(v.layout_rows) + web_h + FOOT_TOP + FOOT_H;
+        let base = CLOCK_H + DATE_GAP + DATE_H + SEARCH_TOP + SEARCH_H + SEARCH_BOTTOM + apps_h(v.layout_rows) + web_h + FOOT_TOP + FOOT_H;
+        // 窓の段の縮小画面の高さ: 画面の高さに収まるように、また数が多い時は横に収まるように縮める
+        let n_wins = v.wins.len();
+        let mut th = 0.0;
+        if n_wins > 0 {
+            let fixed = WIN_PAD * 2.0 + WIN_TITLE_H + WINS_BOTTOM;
+            th = THUMB_H.min(h - 32.0 - base - fixed).max(THUMB_MIN_H);
+            let avail = w - 120.0;
+            let fit_w = (avail + WIN_GAP) / n_wins as f32 - WIN_GAP - WIN_PAD * 2.0;
+            th = th.min(fit_w / THUMB_RATIO).max(THUMB_MIN_H);
+        }
+        let wins_h = if n_wins > 0 { th + WIN_PAD * 2.0 + WIN_TITLE_H + WINS_BOTTOM } else { 0.0 };
+        let total = base + wins_h;
         let mut y = ((h - total) / 2.0).max(0.0);
 
         // 時計と日付
@@ -1094,7 +1139,14 @@ impl Ui {
         if v.focus == Field::Main {
             out.caret = caret;
         }
+        out.hits.push((rect(sx - 8.0, y - 4.0, sx + SEARCH_W + 8.0, y + SEARCH_H + 4.0), Hit::Search));
         y += SEARCH_H + SEARCH_BOTTOM;
+
+        // 開いているウィンドウの段(縮小画面は DWM が後から窓の上に重ねる)
+        if n_wins > 0 {
+            self.draw_wins(v, th, y, &mut out);
+            y += wins_h;
+        }
 
         // アプリ(8個ずつの行で、行ごとに中央そろえ)
         let apps_top = y;
@@ -1305,6 +1357,58 @@ impl Ui {
         }
     }
 
+    /// 開いているウィンドウの段。1列で中央にそろえ、入りきらない分は省いて「+n」を出す
+    fn draw_wins(&self, v: &View, th: f32, y: f32, out: &mut DrawOut) {
+        let w = self.size.0;
+        let tw = th * THUMB_RATIO;
+        let cw = tw + WIN_PAD * 2.0;
+        let ch = th + WIN_PAD * 2.0 + WIN_TITLE_H;
+        let per = (((w - 120.0 + WIN_GAP) / (cw + WIN_GAP)).floor() as usize).max(1);
+        let n = v.wins.len().min(per);
+        let row_w = n as f32 * cw + n.saturating_sub(1) as f32 * WIN_GAP;
+        let x0 = (w - row_w) / 2.0;
+        // 縮小画面の上に別の箱(設定・フォルダー)が出ている時は、縮小画面を出さない(箱の上に重なってしまうため)
+        let covered = v.settings.is_some() || v.folder.is_some();
+        for (i, wt) in v.wins.iter().take(n).enumerate() {
+            let cx = x0 + i as f32 * (cw + WIN_GAP);
+            let cell = rect(cx, y, cx + cw, y + ch);
+            let sel = v.win_sel == Some(i);
+            if sel {
+                self.fill_round(cell, 12.0, self.fg(0.22));
+                self.stroke_round(cell, 12.0, self.fg(0.70));
+            } else if v.hover == Some(Hit::Win(i)) {
+                self.fill_round(cell, 12.0, self.fg(0.12));
+            }
+            // 縮小画面の場所(縦横比を保ってマスに収める)
+            let a = wt.aspect.clamp(0.3, 4.0);
+            let (dw, dh) = if a > THUMB_RATIO { (tw, tw / a) } else { (th * a, th) };
+            let (tx, ty) = (cx + WIN_PAD + (tw - dw) / 2.0, y + WIN_PAD + (th - dh) / 2.0);
+            let dest = rect(tx, ty, tx + dw, ty + dh);
+            if wt.iconic || covered {
+                // 最小化中: 薄い箱の真ん中にアイコン(縮小画面に中身が映らないため)
+                let bx = rect(cx + WIN_PAD, y + WIN_PAD, cx + WIN_PAD + tw, y + WIN_PAD + th);
+                self.fill_round(bx, 8.0, self.fg(0.10));
+                self.stroke_round(bx, 8.0, self.fg(0.30));
+                let s = (th * 0.4).min(48.0);
+                let (mx, my) = ((bx.left + bx.right) / 2.0, (bx.top + bx.bottom) / 2.0);
+                self.icon(wt.icon, wt.title, rect(mx - s / 2.0, my - s / 2.0, mx + s / 2.0, my + s / 2.0));
+            } else {
+                out.thumbs.push((dest, i));
+            }
+            // 題名(アイコン + 文字。長い物は「…」)
+            let ty2 = y + WIN_PAD + th + 4.0;
+            let ix = cx + WIN_PAD;
+            self.icon(wt.icon, wt.title, rect(ix, ty2 + 2.0, ix + 16.0, ty2 + 18.0));
+            self.text(wt.title, &self.f.wtitle, rect(ix + 22.0, ty2, cx + cw - WIN_PAD, ty2 + 20.0), 1.0);
+            out.hits.push((cell, Hit::Win(i)));
+        }
+        if v.wins.len() > n {
+            let more = format!("+{}", v.wins.len() - n);
+            let mx = x0 + row_w + 10.0;
+            self.text(&more, &self.f.tag, rect(mx, y, mx + 40.0, y + ch), 0.8);
+        }
+    }
+
     /// 開いたフォルダー: 真ん中に箱を出し、名前(押すと変えられる)と中のアプリを4列で並べる
     fn draw_folder(&self, fv: &FolderView, v: &View, out: &mut DrawOut) {
         const COLS: usize = 4;
@@ -1495,6 +1599,7 @@ impl Ui {
                 ("デスクトップのアイコンを隠す", sc.icons_hidden, Hit::ShellIcons),
                 ("タスクバーを自動で隠す(画面の一番下にマウスを持っていくと出ます)", sc.autohide, Hit::ShellTaskbar),
                 ("再起動とシャットダウンは、もう一度押して確かめてから実行する", sc.power_confirm, Hit::ShellConfirm),
+                ("Alt+Tab で、Windows の切り替え画面の代わりにランチャーを開く", sc.alt_tab, Hit::ShellAltTab),
             ] {
                 let row = rect(lx - 8.0, cy, lr + 8.0, cy + 36.0);
                 self.switch_row(label, on, true, row, hit, v, out);
