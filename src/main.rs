@@ -269,7 +269,8 @@ thread_local! {
 
 /// 起動からの経過時間つきでログを出す
 /// 常駐中(タスクから起動)は画面に出力が無いので、config.json の隣の log.txt にも書く。
-/// 起動のたびに空にし、LOG_MAX 行で書くのをやめる(大きくしないため)
+/// 起動のたびに空にし、LOG_MAX 行たまったら log-old.txt へ回して新しく書き始める
+/// (長く常駐しても最新の記録が残り、ファイルは 2 つ合わせて LOG_MAX×2 行まで)
 const LOG_MAX: u32 = 400;
 /// 裏のスレッドからも書けるよう、プロセスで1つ
 static LOG_FILE: std::sync::Mutex<Option<(std::fs::File, u32)>> = std::sync::Mutex::new(None);
@@ -292,6 +293,18 @@ fn log(msg: &str) {
     println!("[{t:8.3}] {msg}");
     if let Ok(mut l) = LOG_FILE.lock() {
         if let Some((f, n)) = l.as_mut() {
+            if *n >= LOG_MAX {
+                // いっぱいになったら古い方へ回す(前の log-old.txt は上書き)
+                let p = config::path().with_file_name("log.txt");
+                let old = p.with_file_name("log-old.txt");
+                let _ = f.flush();
+                let _ = std::fs::remove_file(&old);
+                let _ = std::fs::rename(&p, &old);
+                if let Ok(nf) = std::fs::File::create(&p) {
+                    *f = nf;
+                    *n = 0;
+                }
+            }
             if *n < LOG_MAX {
                 let _ = writeln!(f, "[{t:8.3}] {msg}");
                 *n += 1;
@@ -497,6 +510,11 @@ unsafe extern "system" fn on_foreground(
     if hwnd != launcher && unsafe { IsWindowVisible(launcher).as_bool() } {
         hide_launcher(launcher, "前面が移った");
     }
+    if hwnd != launcher && is_elevated(hwnd) {
+        // 管理者で動いている窓(一部のゲームなど)。Alt+Tab が届くかを後で調べられるように残す
+        let (calls, rehooks) = switcher::hook_stats();
+        log(&format!("前面: {}(管理者で動いている)/ キーの見張り {} 回・付け直し {} 回", class_name(hwnd), calls, rehooks));
+    }
     if is_desktop(hwnd) {
         log("前面: デスクトップ → マウスを見始める");
         start_polling();
@@ -506,6 +524,80 @@ unsafe extern "system" fn on_foreground(
             log(&format!("前面: {} → マウスを見るのをやめる", class_name(hwnd)));
         }
         stop_polling();
+    }
+}
+
+/// 管理者で動く見張り役を登録する・やめる。Windows の確認(UAC)が出るので、終わるまで裏のスレッドで待つ。
+/// 見張り役が動き始めると WM_APP_KEYS_HELLO が届き、そこで切り替わる
+fn register_admin_keys(hwnd: HWND, on: bool) {
+    let exe = std::env::current_exe().unwrap_or_default().with_file_name(switcher::KEYS_EXE);
+    if !exe.exists() {
+        log(&format!("管理者の見張り役: {} が exe の隣に無い", switcher::KEYS_EXE));
+        return;
+    }
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+        let file: Vec<u16> = exe.display().to_string().encode_utf16().chain([0]).collect();
+        let params: Vec<u16> = format!("--register {}", if on { "on" } else { "off" }).encode_utf16().chain([0]).collect();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        let started = unsafe { ShellExecuteExW(&mut info) }.is_ok();
+        let mut code = u32::MAX;
+        if started && !info.hProcess.is_invalid() {
+            unsafe {
+                WaitForSingleObject(info.hProcess, INFINITE);
+                let _ = GetExitCodeProcess(info.hProcess, &mut code);
+                let _ = CloseHandle(info.hProcess);
+            }
+        }
+        log(&format!(
+            "管理者の見張り役を{}: {}",
+            if on { "登録" } else { "解除" },
+            if !started { "やめた(確認で「いいえ」か、起動できなかった)".to_string() } else if code == 0 { "できた".to_string() } else { format!("失敗(終了コード {code})") }
+        ));
+        unsafe {
+            let _ = PostMessageW(HWND(target as _), WM_APP_RESULT, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// その窓のプロセスが管理者の権限で動いているか(調べられない時は false)
+fn is_elevated(hwnd: HWND) -> bool {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut token = HANDLE::default();
+        let ok = OpenProcessToken(proc, TOKEN_QUERY, &mut token).is_ok();
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let got = ok
+            && GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elev as *mut _ as _),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+            .is_ok();
+        if ok {
+            let _ = CloseHandle(token);
+        }
+        let _ = CloseHandle(proc);
+        got && elev.TokenIsElevated != 0
     }
 }
 
@@ -929,7 +1021,13 @@ fn on_alttab(hwnd: HWND, back: bool) {
             s.alt_mode = true;
             s.alt_pending = true;
         });
-        log(&format!("Alt+Tab: 前面は {} / 窓 {} 個", class_name(fg), STATE.with(|s| s.borrow().wins.len())));
+        log(&format!(
+            "Alt+Tab: 前面は {} / 窓 {} 個 / キーの見張り {} 回・付け直し {} 回",
+            class_name(fg),
+            STATE.with(|s| s.borrow().wins.len()),
+            switcher::hook_stats().0,
+            switcher::hook_stats().1
+        ));
         unsafe {
             SetTimer(hwnd, TIMER_ALTSHOW, ALTSHOW_MS, None);
             SetTimer(hwnd, TIMER_ALTWATCH, ALTWATCH_MS, None);
@@ -1176,6 +1274,7 @@ fn redraw(hwnd: HWND) {
                         autohide: shell::taskbar_autohide(),
                         power_confirm: !s.config.power_no_confirm,
                         alt_tab: !s.config.alt_tab_off,
+                        admin_keys: switcher::helper().is_some(),
                     }
                 } else {
                     ui::ScreenView::default()
@@ -1825,12 +1924,23 @@ fn on_click(hwnd: HWND, x: f32, y: f32) {
                 s.config.save();
                 !s.config.alt_tab_off
             });
-            if on {
+            if switcher::helper().is_some() {
+                // 管理者の見張り役が動いている時は、そちらに伝える
+                switcher::helper_enable(on);
+            } else if on {
                 switcher::start_hook(hwnd);
             } else {
                 switcher::stop_hook();
             }
-            log(&format!("Alt+Tab でランチャーを開く: {on}(横取り {})", if switcher::hook_running() { "動いている" } else { "止まっている" }));
+            log(&format!(
+                "Alt+Tab でランチャーを開く: {on}(横取り {})",
+                if switcher::helper().is_some() { "管理者の見張り役" } else if switcher::hook_running() { "動いている" } else { "止まっている" }
+            ));
+        }
+        Some(Hit::ShellAdminKeys) => {
+            if !STATE.with(|s| s.borrow().config.alt_tab_off) {
+                register_admin_keys(hwnd, switcher::helper().is_none());
+            }
         }
         Some(Hit::ShellConfirm) => STATE.with(|s| {
             let mut s = s.borrow_mut();
@@ -2232,6 +2342,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_alttab(hwnd, wp.0 == 1);
             LRESULT(0)
         }
+        switcher::WM_APP_KEYS_HELLO => {
+            // 管理者の見張り役が動き始めた: 自分のフックは外して、オン・オフを伝える
+            switcher::stop_hook();
+            switcher::helper_enable(!STATE.with(|s| s.borrow().config.alt_tab_off));
+            log("管理者の見張り役が動き始めた → Alt+Tab はそちらで受ける");
+            redraw(hwnd);
+            LRESULT(0)
+        }
+        switcher::WM_APP_KEYS_BYE => {
+            if !STATE.with(|s| s.borrow().config.alt_tab_off) {
+                switcher::start_hook(hwnd);
+            }
+            log(&format!("管理者の見張り役が終わった → 自分のフックに戻す({})", if switcher::hook_running() { "動いている" } else { "止まっている" }));
+            redraw(hwnd);
+            LRESULT(0)
+        }
         switcher::WM_APP_ALTUP => {
             on_altup(hwnd);
             LRESULT(0)
@@ -2255,7 +2381,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_ALTWATCH);
                 }
-            } else if !switcher::alt_down() {
+            } else if switcher::helper().is_none() && !switcher::alt_down() {
+                // 管理者の見張り役が動いている時は、この見張りはそちらがする
+                // (管理者のゲームが前面の間は、ここからは Alt を押していても「離した」と読めてしまうため)
                 log("Alt を離した知らせが来なかったので、見張りで気づいた");
                 switcher::reset_active();
                 on_altup(hwnd);
@@ -2507,7 +2635,11 @@ fn main() -> Result<()> {
         SetTimer(hwnd, TIMER_WATCH, WATCH_MS, None);
         // Alt+Tab の横取り(設定でオフにできる)。テストの起動では、常駐中のランチャーとぶつからないよう付けない
         let test_run = std::env::vars().any(|(k, _)| k.starts_with("WL_")) && std::env::var("WL_TEST_ALTTAB").is_err();
-        if !test_run && !STATE.with(|s| s.borrow().config.alt_tab_off) {
+        if !test_run && switcher::helper().is_some() {
+            // 管理者の見張り役が先に動いていた: そちらに任せる
+            switcher::helper_enable(!STATE.with(|s| s.borrow().config.alt_tab_off));
+            log("Alt+Tab の横取り: 管理者の見張り役に任せる");
+        } else if !test_run && !STATE.with(|s| s.borrow().config.alt_tab_off) {
             switcher::start_hook(hwnd);
             log(&format!("Alt+Tab の横取り: {}", if switcher::hook_running() { "始めた" } else { "始められなかった" }));
         }

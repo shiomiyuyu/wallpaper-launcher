@@ -116,6 +116,7 @@ pub enum Hit {
     ShellConfirm,
     /// 画面タブ: Alt+Tab でランチャーを開く
     ShellAltTab,
+    ShellAdminKeys,
     /// 開いているウィンドウ(縮小画面の段)
     Win(usize),
     /// 検索欄
@@ -223,6 +224,8 @@ pub struct ScreenView {
     pub autohide: bool,
     pub power_confirm: bool,
     pub alt_tab: bool,
+    /// 管理者で動く見張り役が動いているか
+    pub admin_keys: bool,
 }
 
 /// 開いているウィンドウ1つ(縮小画面そのものは DWM が窓の上に重ねて描く。ここでは枠・題名・最小化中の代わりの絵だけ)
@@ -1600,9 +1603,12 @@ impl Ui {
                 ("タスクバーを自動で隠す(画面の一番下にマウスを持っていくと出ます)", sc.autohide, Hit::ShellTaskbar),
                 ("再起動とシャットダウンは、もう一度押して確かめてから実行する", sc.power_confirm, Hit::ShellConfirm),
                 ("Alt+Tab で、Windows の切り替え画面の代わりにランチャーを開く", sc.alt_tab, Hit::ShellAltTab),
+                ("管理者で動くゲームの中でも Alt+Tab でランチャーを開く(オン・オフの時に Windows の確認が出ます)", sc.admin_keys, Hit::ShellAdminKeys),
             ] {
                 let row = rect(lx - 8.0, cy, lr + 8.0, cy + 36.0);
-                self.switch_row(label, on, true, row, hit, v, out);
+                // 管理者のゲーム用は、Alt+Tab がオンの時だけ意味がある
+                let enabled = hit != Hit::ShellAdminKeys || sc.alt_tab;
+                self.switch_row(label, on, enabled, row, hit, v, out);
                 cy += 38.0;
             }
             cy += 6.0;

@@ -31,6 +31,12 @@ const MAGIC: usize = 0x574C_4154;
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
+/// フックを付け直す間隔(ミリ秒)
+const REHOOK_MS: u32 = 5000;
+/// 付け直した回数(ログ用)
+static REHOOKS: AtomicU32 = AtomicU32::new(0);
+/// フックが呼ばれた回数(ログ用。キーの中身は数えない)
+static CALLS: AtomicU32 = AtomicU32::new(0);
 
 pub struct WinEntry {
     pub hwnd: HWND,
@@ -231,12 +237,18 @@ fn post(msg: u32, wp: usize) {
 /// 低水準キーボードフック。Alt+Tab・Alt を離した・Alt+Esc だけを見て、ランチャーの窓へ知らせる
 unsafe extern "system" fn kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        CALLS.fetch_add(1, Ordering::Relaxed);
         let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         if k.dwExtraInfo != MAGIC {
             let up = k.flags.0 & LLKHF_UP.0 != 0;
             let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0;
             let vk = k.vkCode as u16;
             if vk == VK_TAB.0 && alt {
+                // Windows 標準の切り替え画面がもう出ている時(管理者の窓が前面で最初の Tab を見られなかった時)は、
+                // 横取りせずに標準の画面に任せる(ランチャーと標準の画面が取り合って開いては閉じるのを防ぐ)
+                if !ACTIVE.load(Ordering::Relaxed) && shell_switcher_in_front() {
+                    return unsafe { CallNextHookEx(HHOOK::default(), code, wp, lp) };
+                }
                 if !up {
                     let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
                     if !ACTIVE.swap(true, Ordering::Relaxed) {
@@ -264,6 +276,39 @@ unsafe extern "system" fn kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(HHOOK::default(), code, wp, lp) }
 }
 
+/// 前面が Windows 標準の切り替え画面か
+fn shell_switcher_in_front() -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(GetForegroundWindow(), &mut buf) };
+    let c = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    matches!(c.as_str(), "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame" | "TaskSwitcherWnd")
+}
+
+// ---- 管理者で動く見張り役(src/bin/wallpaper-launcher-keys.rs)とのやりとり ----
+// 見張り役が動いている間は、ランチャー自身のフックは外し、見張り役からの知らせ(上の WM_APP_ALT*)を受ける。
+
+/// 見張り役から: 動き始めた(ランチャーは自分のフックを外す)
+pub const WM_APP_KEYS_HELLO: u32 = WM_APP + 5;
+/// 見張り役から: 終わった(ランチャーは自分のフックに戻す)
+pub const WM_APP_KEYS_BYE: u32 = WM_APP + 6;
+const WM_APP_KEYS_ENABLE: u32 = WM_APP + 20;
+const WM_APP_KEYS_RESET: u32 = WM_APP + 21;
+pub const KEYS_EXE: &str = "wallpaper-launcher-keys.exe";
+
+/// 動いている見張り役の窓(画面に出ない、メッセージ用の窓)
+pub fn helper() -> Option<HWND> {
+    unsafe { FindWindowExW(HWND_MESSAGE, None, windows::core::w!("WallpaperLauncherKeys"), None).ok() }
+}
+
+/// 見張り役に、横取りする・しないを伝える
+pub fn helper_enable(on: bool) {
+    if let Some(h) = helper() {
+        unsafe {
+            let _ = PostMessageW(h, WM_APP_KEYS_ENABLE, WPARAM(on as usize), LPARAM(0));
+        }
+    }
+}
+
 /// Alt+Tab の横取りを始める(専用のスレッドでフックを付ける)。もう動いていれば何もしない
 pub fn start_hook(target: HWND) {
     TARGET.store(target.0 as isize, Ordering::Relaxed);
@@ -273,17 +318,32 @@ pub fn start_hook(target: HWND) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
         let me = GetCurrentThreadId();
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), HINSTANCE(instance.0), 0);
+        // ゲームの読み込みなどで PC が重い時もフックの返事が遅れないよう、このスレッドだけ優先度を上げる
+        // (フックはほぼ一瞬で返すので、ほかの処理の邪魔にはならない)
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let instance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), instance, 0);
         let ok = hook.is_ok();
         if ok {
             THREAD.store(me, Ordering::Relaxed);
         }
         let _ = tx.send(ok);
-        let Ok(hook) = hook else { return };
+        let Ok(mut hook) = hook else { return };
+        // フックは、返事が遅れると Windows が知らせなしに外してしまう(外れたかを知る方法も無い)。
+        // そこで REHOOK_MS ごとに付け直す。Alt+Tab の途中は付け直さない
+        let timer = SetTimer(None, 0, REHOOK_MS, None);
         // フックはこのスレッドのメッセージの受け取りの中で呼ばれる。WM_QUIT で終わる
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_TIMER && !ACTIVE.load(Ordering::Relaxed) {
+                if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), instance, 0) {
+                    let _ = UnhookWindowsHookEx(hook);
+                    hook = h;
+                    REHOOKS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let _ = KillTimer(None, timer);
         let _ = UnhookWindowsHookEx(hook);
         ACTIVE.store(false, Ordering::Relaxed);
     });
@@ -312,4 +372,14 @@ pub fn alt_down() -> bool {
 /// Alt+Tab の途中を終わりにする(Alt を離したのに知らせが来なかった時など)
 pub fn reset_active() {
     ACTIVE.store(false, Ordering::Relaxed);
+    if let Some(h) = helper() {
+        unsafe {
+            let _ = PostMessageW(h, WM_APP_KEYS_RESET, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 見張りの様子(フックが呼ばれた回数, 付け直した回数)。不具合を調べるログ用
+pub fn hook_stats() -> (u32, u32) {
+    (CALLS.load(Ordering::Relaxed), REHOOKS.load(Ordering::Relaxed))
 }

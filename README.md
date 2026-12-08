@@ -13,7 +13,7 @@ pwsh -File install.ps1
 - 黒い画面(コンソール)は出ません。
 - 2つ目を起動しても、すぐ終わります(二重起動しない)。
 - 終了: ⏻ →「ランチャーを終了」。
-- ログ: `bin\log.txt`(起動のたびに空にして 400 行まで)。
+- ログ: `bin\log.txt`(起動のたびに空にする。400 行たまると `log-old.txt` へ回して書き続ける)。
 
 ## パソコンを立ち上げた時に自動で起動する
 ⚙ →「画面」→「パソコンを立ち上げた時に、ランチャーも起動する」。
@@ -54,12 +54,23 @@ Windows 標準の Alt+Tab の画面の代わりに、ランチャーを出す。
 - 仕組み: 専用のスレッドで低レベル キーボード フック(`WH_KEYBOARD_LL`)を置き、Alt を押している間の Tab だけ横取りする。それ以外のキーは何もせずに通す。キーの記録はしない
 - 縮小画面は DWM のサムネイル(Windows が窓の中身を直接はめ込む仕組み)で、画像として取り出してはいない
 - 実装は `src\switcher.rs`(窓の一覧・縮小画面・切り替え・フック)
+- フックは 5 秒ごとに付け直す。返事が遅れたフックを Windows は知らせずに外すため(PC が重い時に起きた)
+- Windows 標準の切り替え画面がもう前に出ている時は横取りしない(取り合って開いたり閉じたりしないように)
+
+### 管理者で動くゲームの中でも使う(キーの見張り役)
+管理者の権限で動いているゲームなどが前面の時は、ふつうの権限のランチャーにキーが届かない(Windows の UIPI)。そのため、キーを見る部分だけを別の小さな exe `wallpaper-launcher-keys.exe`(`src\bin\wallpaper-launcher-keys.rs`)に分け、管理者で動かせるようにしている。ランチャー本体はふつうの権限のまま。
+- ⚙ →「画面」の「管理者で動くゲームの中でも…」をオンにすると、Windows の確認(UAC)が出て、タスク `WallpaperLauncherKeys`(ログオン時・最上位の特権)を登録して起動する。オフで止めてタスクを消す(この時も確認が出る)
+- コマンドでは管理者の PowerShell から `bin\wallpaper-launcher-keys.exe --register on|off`
+- 見張り役は、ランチャーが動いていない時と、Alt+Tab の設定がオフの時は何もしない(Windows に任せる)
+- やりとり: 見張り役 → ランチャーは WM_APP+2〜6 を PostMessage。ランチャー → 見張り役は WM_APP+20〜22(見張り役が ChangeWindowMessageFilterEx でこの3つだけ受けるようにしている)
+- 見張り役が動いている間、ランチャーは自分のフックを外す。見張り役が終わると自分のフックに戻す
+- `install.ps1` は動いている見張り役に終わってもらってから置き換え、タスクから起動し直す
 
 ## 配布用の zip を作る
 ```powershell
 pwsh -File package.ps1
 ```
-`dist\wallpaper-launcher-<版>.zip` ができる(exe・`dist-files\README.txt`(使う人向けの説明)・`dist-files\THIRD_PARTY_LICENSES.txt`・`LICENSE.txt`(MIT))。公開はしない、作るだけ。
+`dist\wallpaper-launcher-<版>.zip` ができる(exe 2つ・`dist-files\README.txt`(使う人向けの説明)・`dist-files\THIRD_PARTY_LICENSES.txt`・`LICENSE.txt`(MIT))。公開はしない、作るだけ。
 依存の部品を変えたら、ライセンス表記を作り直す: `python -I tools/make-licenses.py`
 
 設定の置き場所: exe の隣の config.json。exe の隣に書けない時は `%LOCALAPPDATA%\WallpaperLauncher\config.json`。
