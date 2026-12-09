@@ -192,6 +192,12 @@ pub fn release(list: &mut [WinEntry]) {
     }
 }
 
+/// 窓に「閉じて」と頼む(タイトルバーの × と同じ SC_CLOSE)。頼めたかを返す。
+/// 管理者の権限で動く窓には、権限の低いこのランチャーからは送れない(UIPI)ので false になる
+pub fn close_window(target: HWND) -> bool {
+    unsafe { IsWindow(target).as_bool() && PostMessageW(target, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)).is_ok() }
+}
+
 /// 選んだ窓を前に出す。最小化中なら元に戻す。前に出せたかを返す
 pub fn switch_to(target: HWND) -> bool {
     unsafe {

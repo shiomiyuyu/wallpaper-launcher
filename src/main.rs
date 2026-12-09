@@ -79,6 +79,10 @@ const ALTSHOW_MS: u32 = 120;
 /// Alt+Tab の途中、Alt を離した知らせを取りこぼしていないか見張る(ミリ秒)
 const TIMER_ALTWATCH: usize = 9;
 const ALTWATCH_MS: u32 = 50;
+/// 閉じるように頼んだ窓が、閉じたかを見に行く間隔(ミリ秒)と回数
+const TIMER_WINCLOSE: usize = 10;
+const WINCLOSE_MS: u32 = 400;
+const WINCLOSE_TRIES: u32 = 4;
 const MOTION_MS: f32 = 220.0;
 const MOTION_RISE: f32 = 28.0;
 /// 閉じる動きの長さ(開くより少し短く)と、沈む量(DIP)
@@ -211,6 +215,8 @@ struct State {
     /// 開いているウィンドウ(開いた時に読む)と、選んでいる物
     wins: Vec<switcher::WinEntry>,
     win_sel: Option<usize>,
+    /// 閉じるように頼んだ窓と、その題名・見に行った回数
+    win_closing: Vec<(HWND, String, u32)>,
     /// Alt+Tab で操作中(Alt を離すと選んだ窓へ切り替える)と、まだランチャーを出していない(すぐ離せば直前の窓へ)
     alt_mode: bool,
     alt_pending: bool,
@@ -276,6 +282,7 @@ thread_local! {
         pick_rects: [D2D_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }; 3],
         wins: Vec::new(),
         win_sel: None,
+        win_closing: Vec::new(),
         alt_mode: false,
         alt_pending: false,
         thumb_rects: Vec::new(),
@@ -1013,6 +1020,65 @@ fn choose_win(hwnd: HWND, i: usize, how: &str) {
     log(&format!("切り替え({how}): 「{title}」へ {}({:.1} ms)", if ok { "前に出た" } else { "前に出なかった" }, ms(t)));
 }
 
+/// 窓を閉じるように頼む(タイトルバーの × を押したのと同じ)。
+/// 保存の確認を出すアプリもあるので、閉じたかどうかは少しずつ見に行って、閉じた物から一覧を読み直す
+fn close_win(hwnd: HWND, i: usize, how: &str) {
+    let Some((target, title)) = STATE.with(|s| s.borrow().wins.get(i).map(|e| (e.hwnd, e.title.clone()))) else { return };
+    let ok = switcher::close_window(target);
+    log(&format!("窓を閉じる({how}): 「{title}」{}", if ok { "に頼んだ" } else { "に頼めなかった(管理者の窓など)" }));
+    if !ok {
+        return;
+    }
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.win_closing.retain(|(h, _, _)| *h != target);
+        s.win_closing.push((target, title, 0));
+    });
+    unsafe {
+        SetTimer(hwnd, TIMER_WINCLOSE, WINCLOSE_MS, None);
+    }
+}
+
+/// 閉じるように頼んだ窓を見に行く。閉じた物があれば一覧を読み直す
+fn check_closing(hwnd: HWND) {
+    let (visible, list) = STATE.with(|s| {
+        let s = s.borrow();
+        (s.visible && s.closing.is_none(), s.win_closing.clone())
+    });
+    if !visible {
+        STATE.with(|s| s.borrow_mut().win_closing.clear());
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_WINCLOSE);
+        }
+        return;
+    }
+    let mut gone = false;
+    let mut left = Vec::new();
+    for (h, title, n) in list {
+        let open = unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() };
+        if !open {
+            gone = true;
+        } else if n + 1 < WINCLOSE_TRIES {
+            left.push((h, title, n + 1));
+        } else {
+            log(&format!("「{title}」はまだ開いている(保存の確認などが出ているかもしれない)"));
+        }
+    }
+    if gone {
+        let sel = STATE.with(|s| s.borrow().win_sel);
+        load_wins(hwnd, sel);
+        STATE.with(|s| s.borrow_mut().hover = None);
+        redraw(hwnd);
+    }
+    let empty = left.is_empty();
+    STATE.with(|s| s.borrow_mut().win_closing = left);
+    if empty {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_WINCLOSE);
+        }
+    }
+}
+
 /// Alt+Tab(back = Shift つき)。1回目は窓を読んで「直前の窓」を選び、少し待ってからランチャーを出す。
 /// ランチャーが出ている時は選びを動かす
 fn on_alttab(hwnd: HWND, back: bool) {
@@ -1099,6 +1165,14 @@ fn on_altup(hwnd: HWND) {
 }
 
 /// Alt+Tab の途中をやめて、ランチャーを開いたままにする(文字を打てるように前面にする)
+/// Delete で閉じる窓: ランチャーが出ていて、配置の編集・設定を開いておらず、窓を選んでいる時
+fn delete_target() -> Option<usize> {
+    STATE.with(|s| {
+        let s = s.borrow();
+        if s.visible && s.closing.is_none() && s.edit.is_none() && s.settings.is_none() { s.win_sel } else { None }
+    })
+}
+
 fn pin_launcher(hwnd: HWND) {
     switcher::reset_active();
     STATE.with(|s| {
@@ -2047,6 +2121,10 @@ fn on_click(hwnd: HWND, x: f32, y: f32) {
             choose_win(hwnd, i, "クリック");
             return;
         }
+        Some(Hit::WinClose(i)) => {
+            close_win(hwnd, i, "×");
+            return;
+        }
         Some(Hit::Search) => STATE.with(|s| s.borrow_mut().focus = Field::Main),
         Some(Hit::ShellAltTab) => {
             let on = STATE.with(|s| {
@@ -2568,6 +2646,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             let (x, y) = to_dip(lp);
             on_click(hwnd, x, y);
+            LRESULT(0)
+        }
+        // ホイールのボタン(真ん中)で縮小画面を押すと、その窓を閉じる(ブラウザのタブと同じ)
+        WM_MBUTTONDOWN => {
+            let (x, y) = to_dip(lp);
+            let editing = STATE.with(|s| s.borrow().edit.is_some());
+            if let (false, Some(Hit::Win(i) | Hit::WinClose(i))) = (editing, hit_at(x, y)) {
+                if STATE.with(|s| s.borrow().alt_mode) {
+                    pin_launcher(hwnd);
+                }
+                close_win(hwnd, i, "真ん中ボタン");
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_WINCLOSE => {
+            check_closing(hwnd);
+            LRESULT(0)
+        }
+        // Delete: 選んでいる窓を閉じる(Alt を押したままでも届くよう WM_SYSKEYDOWN も受ける)
+        WM_KEYDOWN | WM_SYSKEYDOWN if wp.0 as u16 == VK_DELETE.0 && delete_target().is_some() => {
+            if let Some(i) = delete_target() {
+                close_win(hwnd, i, "Delete");
+            }
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {

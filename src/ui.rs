@@ -119,6 +119,8 @@ pub enum Hit {
     ShellAdminKeys,
     /// 開いているウィンドウ(縮小画面の段)
     Win(usize),
+    /// 開いているウィンドウを閉じる ×(題名の右端)
+    WinClose(usize),
     /// 検索欄
     Search,
     /// 画面タブ: 画面の並びを変える(配置の編集を始める)
@@ -1490,7 +1492,7 @@ impl Ui {
             if sel {
                 self.fill_round(cell, 12.0, self.fg(0.22));
                 self.stroke_round(cell, 12.0, self.fg(0.70));
-            } else if v.hover == Some(Hit::Win(i)) {
+            } else if v.hover == Some(Hit::Win(i)) || v.hover == Some(Hit::WinClose(i)) {
                 self.fill_round(cell, 12.0, self.fg(0.12));
             }
             // 縮小画面の場所(縦横比を保ってマスに収める)
@@ -1513,8 +1515,26 @@ impl Ui {
             let ty2 = y + WIN_PAD + th + 4.0;
             let ix = cx + WIN_PAD;
             self.icon(wt.icon, wt.title, rect(ix, ty2 + 2.0, ix + 16.0, ty2 + 18.0));
-            self.text(wt.title, &self.f.wtitle, rect(ix + 22.0, ty2, cx + cw - WIN_PAD, ty2 + 20.0), 1.0);
+            // 閉じる ×: 指を乗せている時と選んでいる時だけ、題名の右端に出す。
+            // 縮小画面の上は DWM が上から描いて隠れてしまうので、題名の行に置く
+            let hov_x = v.hover == Some(Hit::WinClose(i));
+            let show_x = sel || hov_x || v.hover == Some(Hit::Win(i));
+            let right = cx + cw - WIN_PAD;
+            let text_r = if show_x { right - 26.0 } else { right };
+            self.text(wt.title, &self.f.wtitle, rect(ix + 22.0, ty2, text_r, ty2 + 20.0), 1.0);
             out.hits.push((cell, Hit::Win(i)));
+            if show_x {
+                let (xc, yc) = (right - 10.0, ty2 + 10.0);
+                if hov_x {
+                    self.circle(xc, yc, 10.0, color(0.85, 0.20, 0.20, 0.95));
+                }
+                let k = 4.0;
+                let c = if hov_x { white(1.0) } else { self.fg(0.85) };
+                self.line(xc - k, yc - k, xc + k, yc + k, 1.6, c);
+                self.line(xc - k, yc + k, xc + k, yc - k, 1.6, c);
+                // 後に積んだ物が先に当たる(hit_at は逆順に探す)
+                out.hits.push((rect(xc - 12.0, yc - 12.0, xc + 12.0, yc + 12.0), Hit::WinClose(i)));
+            }
         }
         if v.wins.len() > n {
             let more = format!("+{}", v.wins.len() - n);
