@@ -30,6 +30,46 @@ pub struct Folder {
     pub big: bool,
 }
 
+/// まとめて開くセット(画面のボタン1つで、中の物を全部開く)
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Bundle {
+    pub name: String,
+    /// アプリの id
+    #[serde(default)]
+    pub apps: Vec<String>,
+    /// Web ピンの URL
+    #[serde(default)]
+    pub webs: Vec<String>,
+}
+
+impl Bundle {
+    pub fn label(&self) -> &str {
+        if self.name.trim().is_empty() { "セット" } else { self.name.trim() }
+    }
+
+    /// 設定の一覧での id(Web は頭に「web:」)が入っているか
+    pub fn has(&self, id: &str) -> bool {
+        match id.strip_prefix("web:") {
+            Some(url) => self.webs.iter().any(|w| w == url),
+            None => self.apps.iter().any(|a| a == id),
+        }
+    }
+
+    /// 入れる・外す
+    pub fn toggle(&mut self, id: &str) {
+        let (list, key) = match id.strip_prefix("web:") {
+            Some(url) => (&mut self.webs, url),
+            None => (&mut self.apps, id),
+        };
+        match list.iter().position(|x| x == key) {
+            Some(i) => {
+                list.remove(i);
+            }
+            None => list.push(key.to_string()),
+        }
+    }
+}
+
 /// pinned の中で、フォルダーを指す id は「folder:番号」
 pub fn is_folder(id: &str) -> bool {
     id.starts_with("folder:")
@@ -81,6 +121,9 @@ pub struct Config {
     /// Web ピン
     #[serde(default)]
     pub webs: Vec<Web>,
+    /// まとめて開くセット
+    #[serde(default)]
+    pub bundles: Vec<Bundle>,
     /// 一覧で初めて見た時刻(UNIX 秒)。最初の読み込みで見つかった物は 0
     #[serde(default)]
     pub seen: BTreeMap<String, u64>,
@@ -96,7 +139,7 @@ pub struct Config {
     /// Alt+Tab でランチャーを開かない(既定は開く)
     #[serde(default)]
     pub alt_tab_off: bool,
-    /// 動かした塊の置き場所: 塊の名前(clock / search / wins / apps / web / foot)→
+    /// 動かした塊の置き場所: 塊の名前(clock / search / wins / apps / web / foot / bundle)→
     /// (真ん中の x, 上端の y) を画面の幅・高さに対する割合(0〜1)で。無い塊は既定の並び
     #[serde(default)]
     pub place: BTreeMap<String, (f32, f32)>,

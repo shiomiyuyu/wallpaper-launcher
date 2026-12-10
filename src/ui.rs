@@ -45,6 +45,10 @@ pub const ICON: f32 = 48.0;
 const APPS_MIN_H: f32 = 80.0;
 const WEB_TOP: f32 = 26.0;
 const WEB_H: f32 = 24.0;
+/// セットのボタンの段
+const BUNDLE_TOP: f32 = 24.0;
+const BUNDLE_H: f32 = 32.0;
+const BUNDLE_GAP: f32 = 10.0;
 const FOOT_TOP: f32 = 34.0;
 const FOOT_H: f32 = 24.0;
 const FOOT_GAP: f32 = 22.0;
@@ -75,6 +79,22 @@ pub enum Hit {
     AppsUp,
     AppsDown,
     Web(usize),
+    /// まとめて開くセットのボタン
+    Bundle(usize),
+    /// PC の状態(押すとメモリの内訳)
+    Mem,
+    /// メモリの内訳: 外・中の何もない所・✕・アプリを閉じる
+    MemOutside,
+    MemBox,
+    MemX,
+    MemClose(usize),
+    /// 設定のセット タブ: 新しい名前・追加・中身を変える・削除・一覧へ戻る・名前を変える
+    BundleName,
+    BundleAdd,
+    BundleEdit(usize),
+    BundleDel(usize),
+    BundleBack,
+    BundleRename,
     Gear,
     Power,
     PowerItem(usize),
@@ -141,10 +161,11 @@ pub enum Block {
     Apps,
     Web,
     Foot,
+    Bundle,
 }
 
 impl Block {
-    pub const ALL: [Block; 6] = [Block::Clock, Block::Search, Block::Wins, Block::Apps, Block::Web, Block::Foot];
+    pub const ALL: [Block; 7] = [Block::Clock, Block::Search, Block::Wins, Block::Apps, Block::Web, Block::Foot, Block::Bundle];
 
     /// config.json に書く名前
     pub fn key(self) -> &'static str {
@@ -155,6 +176,7 @@ impl Block {
             Block::Apps => "apps",
             Block::Web => "web",
             Block::Foot => "foot",
+            Block::Bundle => "bundle",
         }
     }
 
@@ -167,6 +189,7 @@ impl Block {
             Block::Apps => "アプリ",
             Block::Web => "Web",
             Block::Foot => "状態と ⚙ ⏻",
+            Block::Bundle => "セット",
         }
     }
 }
@@ -174,7 +197,7 @@ impl Block {
 impl Hit {
     /// 指の形のカーソルにする物か
     pub fn clickable(self) -> bool {
-        !matches!(self, Hit::SetOutside | Hit::SetBox | Hit::FolderOutside | Hit::FolderBox)
+        !matches!(self, Hit::SetOutside | Hit::SetBox | Hit::FolderOutside | Hit::FolderBox | Hit::MemOutside | Hit::MemBox)
     }
 }
 
@@ -186,6 +209,9 @@ pub enum Field {
     WebName,
     WebUrl,
     FolderName,
+    /// 新しいセットの名前・今のセットの名前
+    BundleName,
+    BundleRename,
 }
 
 pub struct Tile<'a> {
@@ -252,13 +278,17 @@ pub const SWATCHES: [u32; 12] = [
 ];
 
 pub struct SettingsView<'a> {
-    /// 0 = アプリ, 1 = Web, 2 = 色, 3 = 画面
+    /// 0 = アプリ, 1 = Web, 2 = 色, 3 = 画面, 4 = セット
     pub tab: usize,
     pub query: &'a str,
     pub rows: Vec<Row<'a>>,
     pub scroll: f32,
     pub web_name: &'a str,
     pub web_url: &'a str,
+    /// セット タブ: 新しい名前・一覧(名前, 中身の数)・中身を変えているセットの名前
+    pub bundle_name: &'a str,
+    pub bundles: Vec<(&'a str, String)>,
+    pub bundle_edit: Option<&'a str>,
     pub color: ColorView,
     /// 画面タブ: (アイコンを隠しているか, タスクバーを自動で隠しているか)。Windows から読んだ今の状態
     pub screen: ScreenView,
@@ -284,6 +314,13 @@ pub struct WinTile<'a> {
     pub aspect: f32,
     /// 最小化中(DWM の縮小画面に中身が映らないので、アイコンで代わりにする)
     pub iconic: bool,
+}
+
+/// メモリの内訳の箱
+pub struct MemView<'a> {
+    pub totals: crate::memory::Totals,
+    /// (名前, 使用量 GB, 閉じられる窓があるか, もう一度押すと閉じる)
+    pub rows: Vec<(&'a str, f64, bool, bool)>,
 }
 
 pub struct View<'a> {
@@ -316,7 +353,11 @@ pub struct View<'a> {
     pub wins: Vec<WinTile<'a>>,
     pub win_sel: Option<usize>,
     /// 塊ごとの置き場所: (真ん中の x, 上端の y) を画面の幅・高さに対する割合で。None は既定(縦に積んだ並び)
-    pub place: [Option<(f32, f32)>; 6],
+    pub place: [Option<(f32, f32)>; 7],
+    /// セットの名前・メモリの内訳・メモリが残り少ないか
+    pub bundles: Vec<&'a str>,
+    pub mem: Option<MemView<'a>>,
+    pub mem_warn: bool,
     /// 配置の編集中か、つかんでいる塊、真ん中の線に吸い付いているか
     pub edit: bool,
     pub edit_drag: Option<Block>,
@@ -1167,7 +1208,27 @@ impl Ui {
             if r == 0 { APPS_MIN_H } else { (r as f32 * TILE_H + (r - 1) as f32 * TILE_GAP_Y).max(APPS_MIN_H) }
         };
         let web_h = if v.webs.is_empty() && v.all_webs.is_empty() { 0.0 } else { WEB_TOP + WEB_H };
-        let base = CLOCK_H + DATE_GAP + DATE_H + SEARCH_TOP + SEARCH_H + SEARCH_BOTTOM + apps_h(v.layout_rows) + web_h + FOOT_TOP + FOOT_H;
+        // セットのボタン: 横に並べ、入りきらなければ次の段へ
+        let bundle_max = (w - 160.0).min(900.0);
+        let mut bundle_pos: Vec<(f32, usize, f32)> = Vec::new(); // (段の中の x, 段, 幅)
+        let mut bundle_lines: Vec<f32> = Vec::new(); // 段ごとの幅
+        for name in &v.bundles {
+            let bw = (self.measure(name, &self.f.web) + 52.0).min(260.0);
+            match bundle_lines.last().copied() {
+                Some(lw) if lw + BUNDLE_GAP + bw <= bundle_max => {
+                    let n = bundle_lines.len() - 1;
+                    bundle_pos.push((lw + BUNDLE_GAP, n, bw));
+                    bundle_lines[n] = lw + BUNDLE_GAP + bw;
+                }
+                _ => {
+                    bundle_lines.push(bw);
+                    bundle_pos.push((0.0, bundle_lines.len() - 1, bw));
+                }
+            }
+        }
+        let bundle_block_h = bundle_lines.len() as f32 * (BUNDLE_H + BUNDLE_GAP) - BUNDLE_GAP;
+        let bundle_h = if v.bundles.is_empty() { 0.0 } else { BUNDLE_TOP + bundle_block_h };
+        let base = CLOCK_H + DATE_GAP + DATE_H + SEARCH_TOP + SEARCH_H + SEARCH_BOTTOM + apps_h(v.layout_rows) + bundle_h + web_h + FOOT_TOP + FOOT_H;
         // 窓の段の縮小画面の高さ: 画面の高さに収まるように、また数が多い時は横に収まるように縮める
         let n_wins = v.wins.len();
         let mut th = 0.0;
@@ -1205,7 +1266,7 @@ impl Ui {
         let web_row_w = web_tag_w + web_widths.iter().map(|x| x + FOOT_GAP).sum::<f32>();
 
         let foot_items: [(&str, &IDWriteTextFormat, Option<Hit>); 4] = [
-            (v.stats, &self.f.small, None),
+            (v.stats, &self.f.small, Some(Hit::Mem)),
             ("|", &self.f.small, None),
             ("\u{E713}", &self.f.icon_small, Some(Hit::Gear)),
             ("\u{E7E8}", &self.f.icon_small, Some(Hit::Power)),
@@ -1218,8 +1279,9 @@ impl Ui {
         let search_t = clock_t + CLOCK_H + DATE_GAP + DATE_H + SEARCH_TOP;
         let wins_t = search_t + SEARCH_H + SEARCH_BOTTOM;
         let apps_t = wins_t + wins_h;
-        let web_t = apps_t + apps_block_h + WEB_TOP;
-        let foot_t = apps_t + apps_block_h + web_h + FOOT_TOP;
+        let bundle_t = apps_t + apps_block_h + BUNDLE_TOP;
+        let web_t = apps_t + apps_block_h + bundle_h + WEB_TOP;
+        let foot_t = apps_t + apps_block_h + bundle_h + web_h + FOOT_TOP;
         let place = |b: Block, def_top: f32, bw: f32, bh: f32| -> D2D_RECT_F {
             match v.place[b as usize] {
                 Some((fx, fy)) => {
@@ -1351,6 +1413,27 @@ impl Ui {
             }
         }
 
+        // セットのボタン
+        if !v.bundles.is_empty() {
+            let bw = bundle_lines.iter().fold(0.0f32, |a, b| a.max(*b));
+            let rc = place(Block::Bundle, bundle_t, bw, bundle_block_h);
+            blocks.push((Block::Bundle, rc));
+            for (i, (name, (dx, line, iw))) in v.bundles.iter().zip(&bundle_pos).enumerate() {
+                let x = mid(&rc) - bundle_lines[*line] / 2.0 + dx;
+                let y = rc.top + *line as f32 * (BUNDLE_H + BUNDLE_GAP);
+                let r = rect(x, y, x + iw, y + BUNDLE_H);
+                let on = hov(Hit::Bundle(i));
+                self.fill_round(r, BUNDLE_H / 2.0, self.fg(if on { 0.28 } else { 0.14 }));
+                self.stroke_round(r, BUNDLE_H / 2.0, self.fg(if on { 0.70 } else { 0.35 }));
+                self.text("\u{E768}", &self.f.icon_small, rect(x + 10.0, y, x + 30.0, y + BUNDLE_H), 0.95);
+                let nr = rect(x + 36.0, y, x + iw - 12.0, y + BUNDLE_H);
+                self.clip(nr);
+                self.text(name, &self.f.web, nr, 1.0);
+                self.unclip();
+                out.hits.push((r, Hit::Bundle(i)));
+            }
+        }
+
         // Web の行(検索で全部外れた時も、場所はそのまま取っておく)
         if web_h > 0.0 {
             let rc = place(Block::Web, web_t, web_row_w.max(80.0), WEB_H);
@@ -1386,7 +1469,13 @@ impl Ui {
                 _ => 0.9,
             };
             let r = rect(x, y, x + iw + 2.0, y + FOOT_H);
-            self.text(s, f, r, a);
+            if *hit == Some(Hit::Mem) && v.mem_warn {
+                // メモリが残り少ない: 赤い札にして目立たせる
+                self.fill_round(rect(r.left - 10.0, r.top - 4.0, r.right + 10.0, r.bottom + 4.0), 8.0, color(0.80, 0.16, 0.16, 0.95));
+                self.plain(s, f, r, white(1.0));
+            } else {
+                self.text(s, f, r, a);
+            }
             if let Some(hh) = hit {
                 out.hits.push((rect(r.left - 8.0, r.top - 6.0, r.right + 8.0, r.bottom + 6.0), *hh));
                 if *hh == Hit::Power {
@@ -1430,6 +1519,9 @@ impl Ui {
         }
         if let Some(sv) = &v.settings {
             self.draw_settings(sv, v, &mut out);
+        }
+        if let Some(mv) = &v.mem {
+            self.draw_mem(mv, v, &mut out);
         }
 
         unsafe {
@@ -1484,7 +1576,7 @@ impl Ui {
         let ch = th + WIN_PAD * 2.0 + WIN_TITLE_H;
         let row_w = n as f32 * cw + n.saturating_sub(1) as f32 * WIN_GAP;
         // 縮小画面の上に別の箱(設定・フォルダー)が出ている時は、縮小画面を出さない(箱の上に重なってしまうため)
-        let covered = v.settings.is_some() || v.folder.is_some();
+        let covered = v.settings.is_some() || v.folder.is_some() || v.mem.is_some();
         for (i, wt) in v.wins.iter().take(n).enumerate() {
             let cx = x0 + i as f32 * (cw + WIN_GAP);
             let cell = rect(cx, y, cx + cw, y + ch);
@@ -1688,7 +1780,7 @@ impl Ui {
         self.plain("\u{E711}", &self.f.icon_small, close, self.fg(if hov(Hit::SetClose) { 1.0 } else { 0.7 }));
         out.hits.push((close, Hit::SetClose));
         let mut rx = close.left - 6.0;
-        for (i, name) in ["アプリ", "Web", "色", "画面"].iter().enumerate().rev() {
+        for (i, name) in [(0, "アプリ"), (1, "Web"), (4, "セット"), (2, "色"), (3, "画面")].into_iter().rev() {
             let tw = self.measure(name, &self.f.tab) + 24.0;
             let r = rect(rx - tw, hy + 1.0, rx, hy + 27.0);
             if sv.tab == i {
@@ -1703,23 +1795,7 @@ impl Ui {
         let (lx, lr) = (bx + 18.0, bright - 18.0);
 
         if sv.tab == 0 {
-            // 検索欄
-            let sr = rect(lx, cy, lr, cy + 36.0);
-            self.fill_round(sr, 8.0, self.fg(0.08));
-            self.line(sr.left + 4.0, sr.bottom - 1.0, sr.right - 4.0, sr.bottom - 1.0, 2.0, accent);
-            self.plain("\u{E721}", &self.f.icon, rect(sr.left + 6.0, sr.top, sr.left + 30.0, sr.bottom), self.fg(0.8));
-            let c = self.input(
-                sv.query,
-                "インストールされているアプリを検索",
-                &self.f.search,
-                rect(sr.left + 34.0, sr.top + 6.0, sr.right - 10.0, sr.bottom - 6.0),
-                v.focus == Field::SetSearch,
-                false,
-            );
-            if v.focus == Field::SetSearch {
-                out.caret = c;
-            }
-            out.hits.push((sr, Hit::SetSearch));
+            self.draw_set_search(sv, v, out, lx, lr, cy);
             cy += 36.0 + 6.0;
             self.plain(
                 "オンにしたアプリが画面に並びます。新しく入れたアプリも自動でこの一覧に出ます。",
@@ -1729,53 +1805,11 @@ impl Ui {
             );
             cy += 24.0;
 
-            // 一覧(スクロールする)
-            let list = rect(bx + 10.0, cy, bright - 10.0, by + bh - 10.0);
-            out.list_h = list.bottom - list.top;
-            self.clip(list);
-            let first = ((sv.scroll / ROW_H).floor().max(0.0) as usize).min(sv.rows.len());
-            let last = (((sv.scroll + out.list_h) / ROW_H).ceil() as usize).min(sv.rows.len());
-            out.rows_drawn = first..last.max(first);
-            for i in out.rows_drawn.clone() {
-                let row = &sv.rows[i];
-                let top = list.top - sv.scroll + i as f32 * ROW_H;
-                let r = rect(list.left, top, list.right, top + ROW_H);
-                if hov(Hit::Toggle(i)) {
-                    self.fill_round(rect(r.left, r.top + 1.0, r.right, r.bottom - 1.0), 6.0, self.fg(0.06));
-                }
-                let x0 = r.left + 8.0;
-                let mid = top + ROW_H / 2.0;
-                self.icon(row.icon, row.name, rect(x0, mid - ROW_ICON / 2.0, x0 + ROW_ICON, mid + ROW_ICON / 2.0));
-                // 右端: スイッチ
-                let tr = rect(r.right - 8.0 - 34.0, mid - 9.0, r.right - 8.0, mid + 9.0);
-                self.fill_round(tr, 9.0, if row.on { accent } else { self.fg(0.18) });
-                self.circle(if row.on { tr.right - 9.0 } else { tr.left + 9.0 }, mid, 6.0, white(1.0));
-                let mut name_r = tr.left - 12.0;
-                if row.new {
-                    let bw = self.measure("NEW", &self.f.badge) + 10.0;
-                    let br = rect(name_r - bw, mid - 6.5, name_r, mid + 6.5);
-                    self.fill_round(br, 6.5, accent);
-                    self.plain("NEW", &self.f.badge, br, on_color(self.pal.accent));
-                    name_r = br.left - 8.0;
-                }
-                self.plain(row.name, &self.f.row, rect(x0 + ROW_ICON + 12.0, top, name_r, top + ROW_H), self.fg(0.95));
-                // 一覧の外にはみ出た部分は押せないようにする
-                let vis = rect(r.left, r.top.max(list.top), r.right, r.bottom.min(list.bottom));
-                if vis.bottom > vis.top {
-                    out.hits.push((vis, Hit::Toggle(i)));
-                }
-            }
-            if sv.rows.is_empty() {
-                self.plain(
-                    "見つかりません(一覧を読み込み中のこともあります)",
-                    &self.f.hint,
-                    rect(list.left + 8.0, list.top, list.right, list.top + ROW_H),
-                    self.fg(0.75),
-                );
-            }
-            self.unclip();
+            self.draw_rows(sv, v, out, rect(bx + 10.0, cy, bright - 10.0, by + bh - 10.0));
         } else if sv.tab == 2 {
             self.draw_colors(&sv.color, v, out, lx, lr, cy);
+        } else if sv.tab == 4 {
+            self.draw_bundles(sv, v, out, lx, lr, cy, by + bh - 10.0);
         } else if sv.tab == 3 {
             // 画面タブ: Windows 標準の切り替え(ランチャーを止めてもそのまま残る)
             let sc = &sv.screen;
@@ -1861,6 +1895,236 @@ impl Ui {
                 self.plain("まだありません。", &self.f.hint, rect(lx, cy, lr, cy + ROW_H), self.fg(0.75));
             }
         }
+    }
+
+    /// 設定の検索欄
+    fn draw_set_search(&self, sv: &SettingsView, v: &View, out: &mut DrawOut, lx: f32, lr: f32, cy: f32) {
+        let accent = self.acc(1.0);
+        // 検索欄
+        let sr = rect(lx, cy, lr, cy + 36.0);
+        self.fill_round(sr, 8.0, self.fg(0.08));
+        self.line(sr.left + 4.0, sr.bottom - 1.0, sr.right - 4.0, sr.bottom - 1.0, 2.0, accent);
+        self.plain("\u{E721}", &self.f.icon, rect(sr.left + 6.0, sr.top, sr.left + 30.0, sr.bottom), self.fg(0.8));
+        let c = self.input(
+            sv.query,
+            "インストールされているアプリを検索",
+            &self.f.search,
+            rect(sr.left + 34.0, sr.top + 6.0, sr.right - 10.0, sr.bottom - 6.0),
+            v.focus == Field::SetSearch,
+            false,
+        );
+        if v.focus == Field::SetSearch {
+            out.caret = c;
+        }
+        out.hits.push((sr, Hit::SetSearch));
+    }
+
+    /// 設定の、スイッチ付きの一覧(スクロールする)
+    fn draw_rows(&self, sv: &SettingsView, v: &View, out: &mut DrawOut, list: D2D_RECT_F) {
+        let hov = |hit: Hit| v.hover == Some(hit);
+        let accent = self.acc(1.0);
+        // 一覧(スクロールする)
+        out.list_h = list.bottom - list.top;
+        self.clip(list);
+        let first = ((sv.scroll / ROW_H).floor().max(0.0) as usize).min(sv.rows.len());
+        let last = (((sv.scroll + out.list_h) / ROW_H).ceil() as usize).min(sv.rows.len());
+        out.rows_drawn = first..last.max(first);
+        for i in out.rows_drawn.clone() {
+            let row = &sv.rows[i];
+            let top = list.top - sv.scroll + i as f32 * ROW_H;
+            let r = rect(list.left, top, list.right, top + ROW_H);
+            if hov(Hit::Toggle(i)) {
+                self.fill_round(rect(r.left, r.top + 1.0, r.right, r.bottom - 1.0), 6.0, self.fg(0.06));
+            }
+            let x0 = r.left + 8.0;
+            let mid = top + ROW_H / 2.0;
+            self.icon(row.icon, row.name, rect(x0, mid - ROW_ICON / 2.0, x0 + ROW_ICON, mid + ROW_ICON / 2.0));
+            // 右端: スイッチ
+            let tr = rect(r.right - 8.0 - 34.0, mid - 9.0, r.right - 8.0, mid + 9.0);
+            self.fill_round(tr, 9.0, if row.on { accent } else { self.fg(0.18) });
+            self.circle(if row.on { tr.right - 9.0 } else { tr.left + 9.0 }, mid, 6.0, white(1.0));
+            let mut name_r = tr.left - 12.0;
+            if row.new {
+                let bw = self.measure("NEW", &self.f.badge) + 10.0;
+                let br = rect(name_r - bw, mid - 6.5, name_r, mid + 6.5);
+                self.fill_round(br, 6.5, accent);
+                self.plain("NEW", &self.f.badge, br, on_color(self.pal.accent));
+                name_r = br.left - 8.0;
+            }
+            self.plain(row.name, &self.f.row, rect(x0 + ROW_ICON + 12.0, top, name_r, top + ROW_H), self.fg(0.95));
+            // 一覧の外にはみ出た部分は押せないようにする
+            let vis = rect(r.left, r.top.max(list.top), r.right, r.bottom.min(list.bottom));
+            if vis.bottom > vis.top {
+                out.hits.push((vis, Hit::Toggle(i)));
+            }
+        }
+        if sv.rows.is_empty() {
+            self.plain(
+                "見つかりません(一覧を読み込み中のこともあります)",
+                &self.f.hint,
+                rect(list.left + 8.0, list.top, list.right, list.top + ROW_H),
+                self.fg(0.75),
+            );
+        }
+        self.unclip();
+    }
+
+    /// 設定の、文字を入れる欄
+    fn set_field(&self, v: &View, out: &mut DrawOut, r: D2D_RECT_F, s: &str, ph: &str, field: Field, hit: Hit) {
+        let focused = v.focus == field;
+        self.fill_round(r, 6.0, self.fg(0.06));
+        self.stroke_round(r, 6.0, if focused { self.acc(1.0) } else { self.fg(0.15) });
+        let c = self.input(s, ph, &self.f.row, rect(r.left + 10.0, r.top + 4.0, r.right - 8.0, r.bottom - 4.0), focused, false);
+        if focused {
+            out.caret = c;
+        }
+        out.hits.push((r, hit));
+    }
+
+    /// 設定のセット タブ
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bundles(&self, sv: &SettingsView, v: &View, out: &mut DrawOut, lx: f32, lr: f32, mut cy: f32, bottom: f32) {
+        let hov = |hit: Hit| v.hover == Some(hit);
+        let ih = 32.0;
+        if let Some(name) = sv.bundle_edit {
+            // 1つのセットの中身を選ぶ
+            let back = rect(lx, cy, lx + 92.0, cy + ih);
+            self.fill_round(back, 6.0, self.fg(if hov(Hit::BundleBack) { 0.20 } else { 0.10 }));
+            self.plain("← 一覧へ", &self.f.tab, back, self.fg(0.95));
+            out.hits.push((back, Hit::BundleBack));
+            self.set_field(v, out, rect(back.right + 8.0, cy, lr, cy + ih), name, "セットの名前", Field::BundleRename, Hit::BundleRename);
+            cy += ih + 8.0;
+            self.draw_set_search(sv, v, out, lx, lr, cy);
+            cy += 42.0;
+            let msg = "オンにした物を、ボタン1つでまとめて開きます。自動で保存されます。";
+            self.plain(msg, &self.f.hint, rect(lx, cy, lr, cy + 20.0), self.fg(0.75));
+            cy += 24.0;
+            self.draw_rows(sv, v, out, rect(lx - 8.0, cy, lr + 8.0, bottom));
+            return;
+        }
+        let add = rect(lr - 64.0, cy, lr, cy + ih);
+        let name_r = rect(lx, cy, add.left - 8.0, cy + ih);
+        self.set_field(v, out, name_r, sv.bundle_name, "新しいセットの名前(例: ゲーム)", Field::BundleName, Hit::BundleName);
+        self.fill_round(add, 6.0, self.acc(if hov(Hit::BundleAdd) { 0.8 } else { 1.0 }));
+        self.plain("追加", &self.f.tab, add, on_color(self.pal.accent));
+        out.hits.push((add, Hit::BundleAdd));
+        cy += ih + 6.0;
+        let msg = "いくつものアプリと Web を、ボタン1つでまとめて開けます。";
+        self.plain(msg, &self.f.hint, rect(lx, cy, lr, cy + 20.0), self.fg(0.75));
+        cy += 26.0;
+        for (i, (name, sum)) in sv.bundles.iter().enumerate() {
+            let top = cy + i as f32 * ROW_H;
+            if top + ROW_H > bottom {
+                break;
+            }
+            let mid = top + ROW_H / 2.0;
+            let mut x = lr;
+            for (label, hit) in [("削除", Hit::BundleDel(i)), ("中身を変える", Hit::BundleEdit(i))] {
+                let bw = self.measure(label, &self.f.tab) + 16.0;
+                let r = rect(x - bw, mid - 13.0, x, mid + 13.0);
+                self.plain(label, &self.f.tab, r, self.fg(if hov(hit) { 1.0 } else { 0.65 }));
+                out.hits.push((r, hit));
+                x -= bw + 4.0;
+            }
+            let nw = self.measure(name, &self.f.row).min(260.0);
+            self.plain(name, &self.f.row, rect(lx, top, lx + nw + 2.0, top + ROW_H), self.fg(0.95));
+            self.plain(sum, &self.f.url, rect(lx + nw + 14.0, top, x - 6.0, top + ROW_H), self.fg(0.5));
+        }
+        if sv.bundles.is_empty() {
+            self.plain("まだありません。", &self.f.hint, rect(lx, cy, lr, cy + ROW_H), self.fg(0.75));
+        }
+    }
+
+    /// メモリの内訳の箱
+    fn draw_mem(&self, mv: &MemView, v: &View, out: &mut DrawOut) {
+        const W: f32 = 520.0;
+        const PAD: f32 = 22.0;
+        const ROW: f32 = 38.0;
+        let (w, h) = self.size;
+        let hov = |hit: Hit| v.hover == Some(hit);
+        let red = color(0.90, 0.25, 0.25, 1.0);
+        self.fill(rect(0.0, 0.0, w, h), color(0.0, 0.0, 0.0, 0.25));
+        out.hits.push((rect(0.0, 0.0, w, h), Hit::MemOutside));
+        let t = &mv.totals;
+        let bh = PAD + 32.0 + 26.0 + 16.0 + 24.0 + 34.0 + mv.rows.len() as f32 * ROW + 28.0 + PAD - 4.0;
+        let (x0, y0) = ((w - W) / 2.0, ((h - bh) / 2.0).max(8.0));
+        let b = rect(x0, y0, x0 + W, y0 + bh);
+        self.fill_round(b, 14.0, self.panel(0.96));
+        self.stroke_round(b, 14.0, self.fg(0.12));
+        out.hits.push((b, Hit::MemBox));
+        let (lx, lr) = (x0 + PAD, x0 + W - PAD);
+        let mut y = y0 + PAD - 4.0;
+        self.plain("メモリ", &self.f.title, rect(lx, y, lr, y + 28.0), self.fg(1.0));
+        let close = rect(lr - 28.0, y, lr, y + 28.0);
+        self.plain("\u{E711}", &self.f.icon_small, close, self.fg(if hov(Hit::MemX) { 1.0 } else { 0.7 }));
+        out.hits.push((close, Hit::MemX));
+        y += 36.0;
+        // 実メモリの使用量と帯(タスクマネージャーと同じ数え方)
+        let s = format!("使用中 {:.1} / {:.1} GB({:.0}%)", t.phys, t.phys_total, t.ratio() * 100.0);
+        self.plain(&s, &self.f.row, rect(lx, y, lr, y + 22.0), self.fg(0.95));
+        y += 26.0;
+        self.fill_round(rect(lx, y, lr, y + 8.0), 4.0, self.fg(0.15));
+        let fill = (lr - lx) * (t.ratio() as f32).clamp(0.02, 1.0);
+        self.fill_round(rect(lx, y, lx + fill, y + 8.0), 4.0, if t.full() { red } else { self.acc(1.0) });
+        y += 16.0;
+        let tail = if t.can_grow() { "足りなければ Windows が上限を広げます" } else { "この上限は広がりません" };
+        let msg = format!("アプリの予約 {:.1} / {:.1} GB({tail})", t.commit, t.limit);
+        self.plain(&msg, &self.f.hint, rect(lx, y, lr, y + 20.0), self.fg(0.7));
+        y += 24.0;
+        let reason = t.reason();
+        let warn = reason.is_some();
+        let k = reason.unwrap_or_else(|| format!("うち Windows の内部(ドライバなど)は {:.1} GB", t.kernel));
+        self.plain(&k, &self.f.hint, rect(lx, y, lr, y + 20.0), if warn { red } else { self.fg(0.7) });
+        y += 34.0;
+        for (i, (name, gb, can, armed)) in mv.rows.iter().enumerate() {
+            let mid = y + ROW / 2.0;
+            let label = if *armed { "もう一度押すと閉じる" } else if *can { "閉じる" } else { "窓なし" };
+            let bw = self.measure(label, &self.f.tab) + 20.0;
+            let r = rect(lr - bw, mid - 13.0, lr, mid + 13.0);
+            if *armed && *can {
+                self.fill_round(r, 6.0, red);
+                self.plain(label, &self.f.tab, r, white(1.0));
+            } else {
+                if *can {
+                    self.fill_round(r, 6.0, self.fg(if hov(Hit::MemClose(i)) { 0.22 } else { 0.10 }));
+                }
+                self.plain(label, &self.f.tab, r, self.fg(if *can { 0.95 } else { 0.4 }));
+            }
+            if *can {
+                out.hits.push((r, Hit::MemClose(i)));
+            }
+            let gx = lr - 250.0;
+            self.plain(&format!("{gb:.1} GB"), &self.f.row, rect(gx, y, gx + 80.0, y + ROW), self.fg(0.85));
+            self.plain(name, &self.f.row, rect(lx, y, gx - 10.0, y + ROW), self.fg(0.95));
+            y += ROW;
+        }
+        let msg = "「閉じる」は窓の × と同じです。保存の確認が出ることがあります。";
+        self.plain(msg, &self.f.hint, rect(lx, y + 6.0, lr, y + 26.0), self.fg(0.6));
+    }
+
+    /// テスト用: 描いた画像を、灰色の背景に重ねて BMP で書き出す(画面には何も出さない)
+    pub fn dump(&self, path: &str) {
+        let Some(sf) = &self.surface else { return };
+        let (w, h) = (sf.size.cx as usize, sf.size.cy as usize);
+        let mut px = unsafe { std::slice::from_raw_parts(sf.bits, w * h * 4) }.to_vec();
+        for p in px.chunks_exact_mut(4) {
+            for c in 0..3 {
+                p[c] = (p[c] as u32 + 90 * (255 - p[3] as u32) / 255).min(255) as u8;
+            }
+            p[3] = 255;
+        }
+        let mut f: Vec<u8> = Vec::with_capacity(54 + px.len());
+        f.extend(b"BM");
+        f.extend((54 + px.len() as u32).to_le_bytes());
+        f.extend([0u8; 4]);
+        f.extend(54u32.to_le_bytes());
+        f.extend(40u32.to_le_bytes());
+        f.extend((w as i32).to_le_bytes());
+        f.extend((-(h as i32)).to_le_bytes());
+        f.extend([1u8, 0, 32, 0]);
+        f.extend([0u8; 24]);
+        f.extend(px);
+        let _ = std::fs::write(path, f);
     }
 
     /// スイッチの行(on: 入っているか、enabled: 押せるか)

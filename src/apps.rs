@@ -6,6 +6,7 @@
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::*;
@@ -145,6 +146,27 @@ unsafe fn bitmap_pixels(hbm: HBITMAP) -> Option<Icon> {
 /// アプリを起動する。アプリ フォルダーの項目を、エクスプローラーでダブルクリックした時と同じ方法で開く
 /// (普通のアプリ・ストアアプリ・steam:// などの項目のどれでも動くように)
 pub fn launch(id: &str) -> bool {
+    launch_with(id, 0)
+}
+
+/// 起動し終わるまで待つ版(作業用スレッドから続けて開く時に使う)
+pub fn launch_wait(id: &str) -> bool {
+    launch_with(id, SEE_MASK_NOASYNC)
+}
+
+/// ショートカットの先の exe(小文字のパス)。ストアアプリなど、分からない物は None
+pub fn target_path(id: &str) -> Option<String> {
+    // System.Link.TargetParsingPath
+    const KEY: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25), pid: 2 };
+    let path: Vec<u16> = format!("shell:AppsFolder\\{id}").encode_utf16().chain([0]).collect();
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None).ok()?;
+        let s = take_pwstr(item.GetString(&KEY).ok()?).to_lowercase();
+        s.ends_with(".exe").then_some(s)
+    }
+}
+
+fn launch_with(id: &str, extra: u32) -> bool {
     let target: Vec<u16> = format!("shell:AppsFolder\\{id}").encode_utf16().chain([0]).collect();
     unsafe {
         let item: Result<IShellItem> = SHCreateItemFromParsingName(PCWSTR(target.as_ptr()), None);
@@ -152,7 +174,7 @@ pub fn launch(id: &str) -> bool {
         let Ok(pidl) = SHGetIDListFromObject(&item) else { return open(&target) };
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI,
+            fMask: SEE_MASK_IDLIST | SEE_MASK_FLAG_NO_UI | extra,
             nShow: SW_SHOWNORMAL.0,
             lpIDList: pidl as _,
             ..Default::default()

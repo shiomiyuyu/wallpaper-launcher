@@ -18,6 +18,7 @@
 
 mod apps;
 mod config;
+mod memory;
 mod power;
 mod shell;
 mod stats;
@@ -47,8 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 use apps::{App, Icon};
-use config::{Config, Web, is_folder};
-use ui::{Block, Field, FolderView, Hit, Row, SettingsView, Tile, View, WebTile, WinTile};
+use config::{Bundle, Config, Web, is_folder};
+use ui::{Block, Field, FolderView, Hit, MemView, Row, SettingsView, Tile, View, WebTile, WinTile};
 
 /// マウスの状態を見る間隔(ミリ秒)。デスクトップが前面の時だけ動く。
 const POLL_MS: u32 = 10;
@@ -100,6 +101,8 @@ const MAX_RESULTS: usize = 16;
 enum Req {
     Enumerate,
     Icon(String, u32),
+    /// まとめて開く(アプリの id, Web の URL)
+    Open(Vec<String>, Vec<String>),
 }
 
 /// 作業用スレッドからの結果
@@ -120,6 +123,23 @@ struct SetState {
     /// 色タブ: 何の色を変えているか(0 文字 / 1 幕 / 2 強調)と、色選びの位置(色相, 鮮やかさ, 明るさ)
     target: usize,
     hsv: (f32, f32, f32),
+    /// セット タブ: 中身を変えているセットと、開いた時に入っていた物(一覧の先頭に出す)
+    bundle: Option<usize>,
+    chosen: Vec<String>,
+}
+
+/// メモリの内訳の箱の状態
+struct MemState {
+    totals: memory::Totals,
+    rows: Vec<memory::Proc>,
+    /// 「閉じる」を1回押したアプリ(もう一度押すと閉じる)
+    armed: Option<String>,
+}
+
+impl MemState {
+    fn read(armed: Option<String>) -> MemState {
+        MemState { totals: memory::Totals::read(), rows: memory::top(6), armed }
+    }
 }
 
 /// 配置の編集中の状態
@@ -136,7 +156,7 @@ const SNAP_DIP: f32 = 16.0;
 
 impl SetState {
     fn new(tab: usize) -> SetState {
-        SetState { tab, scroll: 0.0, target: 0, hsv: (0.0, 0.0, 1.0) }
+        SetState { tab, scroll: 0.0, target: 0, hsv: (0.0, 0.0, 1.0), bundle: None, chosen: Vec::new() }
     }
 }
 
@@ -164,6 +184,8 @@ struct State {
     set_query: String,
     web_name: String,
     web_url: String,
+    bundle_name: String,
+    mem: Option<MemState>,
     /// IME などから届いた UTF-16 の前半(サロゲートペアの片割れ)
     pending_high: Option<u16>,
     // 画面の状態
@@ -250,6 +272,8 @@ thread_local! {
         set_query: String::new(),
         web_name: String::new(),
         web_url: String::new(),
+        bundle_name: String::new(),
+        mem: None,
         pending_high: None,
         power_open: false,
         power_armed: None,
@@ -381,6 +405,10 @@ fn spawn_worker(hwnd: HWND) -> (Sender<Req>, Receiver<Resp>) {
         }
         for req in rx {
             let resp = match req {
+                Req::Open(ids, urls) => {
+                    open_all(&ids, &urls);
+                    continue;
+                }
                 Req::Enumerate => Resp::Apps(apps::enumerate().unwrap_or_default()),
                 Req::Icon(id, px) => {
                     let icon = apps::icon(&id, px);
@@ -398,6 +426,26 @@ fn spawn_worker(hwnd: HWND) -> (Sender<Req>, Receiver<Resp>) {
         }
     });
     (tx, rrx)
+}
+
+/// セットの中身を順に開く(作業用スレッドで動く)。もう窓が開いているアプリは飛ばす
+fn open_all(ids: &[String], urls: &[String]) {
+    let open = switcher::open_exes();
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(150));
+    for id in ids {
+        if apps::target_path(id).is_some_and(|p| open.contains(&p)) {
+            log(&format!("セット: {id} はもう開いている"));
+            continue;
+        }
+        let ok = apps::launch_wait(id);
+        log(&format!("セット: 起動 {id}: {}", if ok { "成功" } else { "失敗" }));
+        wait();
+    }
+    for url in urls {
+        let ok = apps::open_url(url);
+        log(&format!("セット: Web を開く {url}: {}", if ok { "成功" } else { "失敗" }));
+        wait();
+    }
 }
 
 fn send(req: Req) {
@@ -908,6 +956,7 @@ fn finish_hide(hwnd: HWND, why: &str) {
         s.motion = None;
         s.closing = None;
         s.settings = None;
+        s.mem = None;
         s.power_open = false;
         s.power_armed = None;
         s.hover = None;
@@ -1169,7 +1218,7 @@ fn on_altup(hwnd: HWND) {
 fn delete_target() -> Option<usize> {
     STATE.with(|s| {
         let s = s.borrow();
-        if s.visible && s.closing.is_none() && s.edit.is_none() && s.settings.is_none() { s.win_sel } else { None }
+        if s.visible && s.closing.is_none() && s.edit.is_none() && s.settings.is_none() && s.mem.is_none() { s.win_sel } else { None }
     })
 }
 
@@ -1352,14 +1401,35 @@ fn redraw(hwnd: HWND) {
         let settings = s.settings.as_ref().map(|ss| {
             let sq = s.set_query.trim();
             let list: Vec<&App> = s.apps.iter().filter(|a| sq.is_empty() || matches(&a.name, sq)).collect();
-            row_ids = list.iter().map(|a| a.id.clone()).collect();
+            let editing = ss.bundle.and_then(|i| s.config.bundles.get(i));
+            let rows: Vec<Row> = if let Some(b) = editing {
+                // セットの中身: Web ピンとアプリ。開いた時に入っていた物を先に
+                let mut v: Vec<(String, Row)> = Vec::new();
+                for w in s.config.webs.iter().filter(|w| sq.is_empty() || matches(&w.name, sq)) {
+                    let id = format!("web:{}", w.url);
+                    let on = b.has(&id);
+                    v.push((id, Row { name: &w.name, icon: None, new: false, on }));
+                }
+                for a in &list {
+                    v.push((a.id.clone(), Row { name: &a.name, icon: icon_of(s, &a.id, rpx), new: false, on: b.has(&a.id) }));
+                }
+                v.sort_by_key(|(id, _)| !ss.chosen.contains(id));
+                let (ids, rows): (Vec<String>, Vec<Row>) = v.into_iter().unzip();
+                row_ids = ids;
+                rows
+            } else {
+                row_ids = list.iter().map(|a| a.id.clone()).collect();
+                list.iter()
+                    .map(|a| Row { name: &a.name, icon: icon_of(s, &a.id, rpx), new: s.config.is_new(&a.id), on: s.config.is_shown(&a.id) })
+                    .collect()
+            };
             SettingsView {
                 tab: ss.tab,
                 query: &s.set_query,
-                rows: list
-                    .iter()
-                    .map(|a| Row { name: &a.name, icon: icon_of(s, &a.id, rpx), new: s.config.is_new(&a.id), on: s.config.is_shown(&a.id) })
-                    .collect(),
+                rows,
+                bundle_name: &s.bundle_name,
+                bundles: s.config.bundles.iter().map(|b| (b.label(), format!("アプリ {}・Web {}", b.apps.len(), b.webs.len()))).collect(),
+                bundle_edit: editing.map(|b| b.name.as_str()),
                 scroll: ss.scroll,
                 web_name: &s.web_name,
                 web_url: &s.web_url,
@@ -1407,6 +1477,12 @@ fn redraw(hwnd: HWND) {
             wins: s.wins.iter().map(|e| WinTile { title: &e.title, icon: e.icon.as_ref(), aspect: e.aspect, iconic: e.iconic }).collect(),
             win_sel: s.win_sel,
             place: Block::ALL.map(|b| s.config.place.get(b.key()).copied()),
+            bundles: s.config.bundles.iter().map(|b| b.label()).collect(),
+            mem: s.mem.as_ref().map(|m| MemView {
+                totals: m.totals,
+                rows: m.rows.iter().map(|p| (p.name.as_str(), p.gb, !p.windows.is_empty(), m.armed.as_deref() == Some(p.name.as_str()))).collect(),
+            }),
+            mem_warn: s.stats.mem_warn,
             edit: s.edit.is_some(),
             edit_drag: s.edit.as_ref().and_then(|e| e.drag.map(|d| d.0)),
             edit_snap: s.edit.as_ref().is_some_and(|e| e.snap),
@@ -1419,7 +1495,10 @@ fn redraw(hwnd: HWND) {
         return;
     }
     // 見えている物のうち、アイコンがまだ無い物を頼む
-    let rows_need: Vec<String> = row_ids.get(out.rows_drawn.clone()).map(|r| r.to_vec()).unwrap_or_default();
+    let rows_need: Vec<String> = row_ids
+        .get(out.rows_drawn.clone())
+        .map(|r| r.iter().filter(|id| !id.starts_with("web:")).cloned().collect())
+        .unwrap_or_default();
     request_icons(&need, main_px(dpi));
     request_icons(&rows_need, row_px(dpi));
     move_ime(hwnd, out.caret, dpi);
@@ -1817,6 +1896,93 @@ fn launch_app(hwnd: HWND, id: &str) {
     hide_launcher(hwnd, "アプリを起動");
 }
 
+/// セットをまとめて開く。今この PC に無いアプリと、消した Web ピンは飛ばす
+fn open_bundle(hwnd: HWND, i: usize) {
+    let found = STATE.with(|st| {
+        let mut guard = st.borrow_mut();
+        let s: &mut State = &mut guard;
+        let b = s.config.bundles.get(i)?.clone();
+        let ids: Vec<String> = b.apps.iter().filter(|id| s.apps.iter().any(|a| &a.id == *id)).cloned().collect();
+        let urls: Vec<String> = b.webs.iter().filter(|u| s.config.webs.iter().any(|w| &w.url == *u)).cloned().collect();
+        let before = s.config.launched.len();
+        s.config.launched.extend(ids.iter().cloned());
+        if s.config.launched.len() != before {
+            s.config.save();
+        }
+        Some((b.label().to_string(), ids, urls))
+    });
+    let Some((name, ids, urls)) = found else { return };
+    log(&format!("セット「{name}」: アプリ {}・Web {}", ids.len(), urls.len()));
+    if ids.is_empty() && urls.is_empty() {
+        // 空のセット: 中身を選ぶ画面を出す
+        edit_bundle(i);
+        return redraw(hwnd);
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    send(Req::Open(ids, urls));
+    hide_launcher(hwnd, "セットを開く");
+}
+
+/// 設定を開いて、セットの中身を選ぶ画面にする
+fn edit_bundle(i: usize) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(b) = s.config.bundles.get(i).cloned() else { return };
+        let mut ss = SetState::new(4);
+        ss.bundle = Some(i);
+        ss.chosen = b.apps.iter().cloned().chain(b.webs.iter().map(|u| format!("web:{u}"))).collect();
+        s.settings = Some(ss);
+        s.set_query.clear();
+        s.focus = Field::SetSearch;
+    });
+}
+
+/// 新しいセットを作って、中身を選ぶ画面へ
+fn add_bundle() {
+    let i = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let name = s.bundle_name.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        s.config.bundles.push(Bundle { name, ..Default::default() });
+        s.config.save();
+        s.bundle_name.clear();
+        Some(s.config.bundles.len() - 1)
+    });
+    if let Some(i) = i {
+        edit_bundle(i);
+    }
+}
+
+/// セットの一覧へ戻る
+fn bundle_back() {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.settings = Some(SetState::new(4));
+        s.set_query.clear();
+        s.focus = Field::BundleName;
+    });
+}
+
+/// メモリの内訳の「閉じる」: 1回目は確認、2回目でそのアプリの窓を全部閉じるように頼む
+fn mem_close(i: usize) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(m) = s.mem.as_mut() else { return };
+        let Some(p) = m.rows.get(i) else { return };
+        if m.armed.as_deref() != Some(p.name.as_str()) {
+            m.armed = Some(p.name.clone());
+            return;
+        }
+        let n = p.windows.iter().filter(|h| switcher::close_window(**h)).count();
+        log(&format!("メモリの内訳から閉じる: {}({} 個の窓のうち {n} 個に頼んだ)", p.name, p.windows.len()));
+        m.armed = None;
+    });
+}
+
 fn open_web(hwnd: HWND, i: usize) {
     let url = STATE.with(|s| s.borrow().config.webs.get(i).map(|w| w.url.clone()));
     if let Some(url) = url {
@@ -2038,6 +2204,27 @@ fn on_click(hwnd: HWND, x: f32, y: f32) {
             power::run(i);
             return;
         }
+        Some(Hit::Bundle(i)) => return open_bundle(hwnd, i),
+        Some(Hit::Mem) => STATE.with(|s| s.borrow_mut().mem = Some(MemState::read(None))),
+        Some(Hit::MemOutside) | Some(Hit::MemX) => STATE.with(|s| s.borrow_mut().mem = None),
+        Some(Hit::MemBox) => STATE.with(|s| {
+            if let Some(m) = s.borrow_mut().mem.as_mut() {
+                m.armed = None;
+            }
+        }),
+        Some(Hit::MemClose(i)) => mem_close(i),
+        Some(Hit::BundleName) => STATE.with(|s| s.borrow_mut().focus = Field::BundleName),
+        Some(Hit::BundleRename) => STATE.with(|s| s.borrow_mut().focus = Field::BundleRename),
+        Some(Hit::BundleAdd) => add_bundle(),
+        Some(Hit::BundleEdit(i)) => edit_bundle(i),
+        Some(Hit::BundleBack) => bundle_back(),
+        Some(Hit::BundleDel(i)) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if i < s.config.bundles.len() {
+                s.config.bundles.remove(i);
+                s.config.save();
+            }
+        }),
         Some(Hit::AppsUp) => return scroll_apps(hwnd, -1),
         Some(Hit::AppsDown) => return scroll_apps(hwnd, 1),
         Some(Hit::Power) => STATE.with(|s| {
@@ -2087,10 +2274,14 @@ fn on_click(hwnd: HWND, x: f32, y: f32) {
             let mut s = s.borrow_mut();
             if let Some(ss) = s.settings.as_mut() {
                 ss.tab = t;
+                ss.bundle = None;
+                ss.scroll = 0.0;
             }
+            s.set_query.clear();
             s.focus = match t {
                 0 => Field::SetSearch,
                 1 => Field::WebName,
+                4 => Field::BundleName,
                 _ => Field::Main,
             };
             sync_pick(&mut s);
@@ -2203,7 +2394,14 @@ fn on_click(hwnd: HWND, x: f32, y: f32) {
         Some(Hit::Toggle(i)) => STATE.with(|s| {
             let mut s = s.borrow_mut();
             if let Some(id) = s.row_ids.get(i).cloned() {
-                s.config.toggle_pin(&id);
+                match s.settings.as_ref().and_then(|ss| ss.bundle) {
+                    Some(b) => {
+                        if let Some(b) = s.config.bundles.get_mut(b) {
+                            b.toggle(&id);
+                        }
+                    }
+                    None => s.config.toggle_pin(&id),
+                }
                 s.config.save();
             }
         }),
@@ -2266,7 +2464,7 @@ fn scroll_apps(hwnd: HWND, step: i32) {
 }
 
 fn on_wheel(hwnd: HWND, delta: i16) {
-    if STATE.with(|s| s.borrow().folder_open.is_some()) {
+    if STATE.with(|s| s.borrow().folder_open.is_some() || s.borrow().mem.is_some()) {
         return;
     }
     // 設定画面を開いていなければ、アプリの段を送る
@@ -2287,7 +2485,7 @@ fn on_wheel(hwnd: HWND, delta: i16) {
         let mut s = s.borrow_mut();
         let max = (s.row_ids.len() as f32 * ui::ROW_H - s.list_h).max(0.0);
         let Some(ss) = s.settings.as_mut() else { return false };
-        if ss.tab != 0 {
+        if ss.tab != 0 && ss.bundle.is_none() {
             return false;
         }
         let next = (ss.scroll - delta as f32 / 120.0 * ui::ROW_H * 3.0).clamp(0.0, max);
@@ -2310,6 +2508,11 @@ fn with_field<R>(f: impl FnOnce(&mut String) -> R) -> R {
             Field::SetSearch => &mut s.set_query,
             Field::WebName => &mut s.web_name,
             Field::WebUrl => &mut s.web_url,
+            Field::BundleName => &mut s.bundle_name,
+            Field::BundleRename => match s.settings.as_ref().and_then(|ss| ss.bundle).and_then(|i| s.config.bundles.get_mut(i)) {
+                Some(b) => &mut b.name,
+                None => &mut s.bundle_name,
+            },
             Field::FolderName => {
                 let fid = s.folder_open.clone().unwrap_or_default();
                 match s.config.folders.get_mut(&fid) {
@@ -2376,6 +2579,14 @@ fn on_enter(hwnd: HWND) {
             });
             redraw(hwnd);
         }
+        Field::BundleName => {
+            add_bundle();
+            redraw(hwnd);
+        }
+        Field::BundleRename => {
+            STATE.with(|s| s.borrow_mut().focus = Field::SetSearch);
+            redraw(hwnd);
+        }
         Field::SetSearch => {}
     }
 }
@@ -2385,7 +2596,7 @@ fn on_char(hwnd: HWND, unit: u16) {
     // フォルダーを開いている時は、名前を書き換えている時だけ文字を受ける。設定の色タブでは受けない
     if STATE.with(|s| {
         let s = s.borrow();
-        (s.folder_open.is_some() && s.focus != Field::FolderName) || s.settings.as_ref().is_some_and(|ss| ss.tab >= 2)
+        (s.folder_open.is_some() && s.focus != Field::FolderName) || s.settings.as_ref().is_some_and(|ss| matches!(ss.tab, 2 | 3)) || s.mem.is_some()
     }) {
         return;
     }
@@ -2440,6 +2651,9 @@ fn on_char(hwnd: HWND, unit: u16) {
         let mut s = s.borrow_mut();
         if s.focus == Field::Main {
             s.app_scroll = 0;
+        }
+        if s.focus == Field::BundleRename {
+            s.config.save();
         }
         if s.focus == Field::SetSearch {
             if let Some(ss) = s.settings.as_mut() {
@@ -2497,6 +2711,8 @@ fn on_escape(hwnd: HWND) {
         return redraw(hwnd);
     }
     enum Act {
+        Mem,
+        BundleBack,
         Settings,
         Rename,
         Folder,
@@ -2506,7 +2722,11 @@ fn on_escape(hwnd: HWND) {
     }
     let act = STATE.with(|s| {
         let s = s.borrow();
-        if s.settings.is_some() {
+        if s.mem.is_some() {
+            Act::Mem
+        } else if s.settings.as_ref().is_some_and(|ss| ss.bundle.is_some()) {
+            Act::BundleBack
+        } else if s.settings.is_some() {
             Act::Settings
         } else if s.focus == Field::FolderName {
             Act::Rename
@@ -2521,6 +2741,8 @@ fn on_escape(hwnd: HWND) {
         }
     });
     match act {
+        Act::Mem => STATE.with(|s| s.borrow_mut().mem = None),
+        Act::BundleBack => bundle_back(),
         Act::Settings => close_settings(),
         Act::Rename => STATE.with(|s| {
             let mut s = s.borrow_mut();
@@ -2569,7 +2791,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_CLOCK => {
-            STATE.with(|s| s.borrow_mut().stats.update());
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.stats.update();
+                if let Some(m) = s.mem.take() {
+                    s.mem = Some(MemState::read(m.armed));
+                }
+            });
             follow_under();
             redraw(hwnd);
             LRESULT(0)
@@ -2674,6 +2902,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_RBUTTONDOWN => {
             if STATE.with(|s| s.borrow().edit.is_some()) {
                 end_edit();
+                redraw(hwnd);
+            } else if STATE.with(|s| s.borrow_mut().mem.take().is_some()) {
                 redraw(hwnd);
             } else if STATE.with(|s| s.borrow().settings.is_some()) {
                 close_settings();
@@ -2922,6 +3152,60 @@ fn main() -> Result<()> {
             start_polling();
         }
 
+        // テスト用: 画面には何も出さずに描いて、画像に書き出して終わる(WL_TEST_DUMP=画像のパス, WL_TEST_VIEW=main|mem|warn|list|edit)
+        if let Ok(path) = std::env::var("WL_TEST_DUMP") {
+            let pump = |ms_wait: u64| {
+                let end = Instant::now() + std::time::Duration::from_millis(ms_wait);
+                let mut msg = MSG::default();
+                while Instant::now() < end {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            };
+            pump(2500);
+            let mut u = ui::Ui::new()?;
+            u.prepare(hwnd, POINT::default(), 1920, 1080, 96.0)?;
+            UI.with(|x| *x.borrow_mut() = Some(u));
+            STATE.with(|s| s.borrow_mut().dpi = 96.0);
+            match std::env::var("WL_TEST_VIEW").as_deref() {
+                Ok("mem") => STATE.with(|s| {
+                    let mut m = MemState::read(None);
+                    // WL_TEST_MEM=full|grow|phys|etw|kernel: その警告が出る数字にする
+                    match std::env::var("WL_TEST_MEM").as_deref() {
+                        Ok("full") => {
+                            m.totals.commit = m.totals.limit * 0.9;
+                            m.totals.cap = m.totals.limit;
+                        }
+                        // 予約は多いが、まだ広げられる(赤くならないはず)
+                        Ok("grow") => m.totals.commit = m.totals.limit * 0.95,
+                        Ok("phys") => m.totals.phys = m.totals.phys_total * 0.95,
+                        Ok("etw") => m.totals.etw = 12.3,
+                        Ok("kernel") => m.totals.kernel = 12.3,
+                        _ => {}
+                    }
+                    // 内部の種類別の量が読めているかも確かめる(FMfn はファイルの名前で、いつも 0 より多い)
+                    log(&format!("メモリ: {:?} / FMfn {:.3} GB", m.totals, memory::pool_gb(&[b"FMfn"])));
+                    m.armed = m.rows.iter().find(|p| !p.windows.is_empty()).map(|p| p.name.clone());
+                    s.borrow_mut().mem = Some(m);
+                }),
+                Ok("warn") => STATE.with(|s| s.borrow_mut().stats.mem_warn = true),
+                Ok("list") => bundle_back(),
+                Ok("edit") => edit_bundle(0),
+                _ => {}
+            }
+            redraw(hwnd);
+            pump(1500);
+            redraw(hwnd);
+            UI.with(|x| {
+                if let Some(u) = x.borrow().as_ref() {
+                    u.dump(&path);
+                }
+            });
+            UI.with(|x| x.borrow_mut().take());
+            return Ok(());
+        }
         if std::env::var("WL_SHOW_ON_START").as_deref() == Ok("1") {
             // 撮影テスト用: 一覧とアイコンが読み終わるのを少し待ってから出す
             if let Ok(ms_wait) = std::env::var("WL_SHOW_DELAY").map(|v| v.parse::<u64>().unwrap_or(0)) {
@@ -2955,6 +3239,8 @@ fn main() -> Result<()> {
         }
         let _ = UnhookWinEvent(hook);
         switcher::stop_hook();
+        // 描く道具は、スレッドの片付けに任せず先に手放す(任せると終了時に異常終了することがあった)
+        UI.with(|x| x.borrow_mut().take());
     }
     Ok(())
 }

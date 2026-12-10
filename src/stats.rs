@@ -12,6 +12,8 @@ pub struct Stats {
     pub cpu: u32,
     pub mem: u32,
     pub disk_free_gb: u64,
+    /// メモリが残り少ない
+    pub mem_warn: bool,
 }
 
 fn ft(f: FILETIME) -> u64 {
@@ -40,6 +42,7 @@ impl Stats {
             if GlobalMemoryStatusEx(&mut m).is_ok() {
                 self.mem = m.dwMemoryLoad;
             }
+            self.mem_warn = crate::memory::Totals::read().warn();
             let mut free = 0u64;
             if GetDiskFreeSpaceExW(w!("C:\\"), Some(&mut free), None, None).is_ok() {
                 self.disk_free_gb = free / 1_000_000_000;
@@ -48,6 +51,7 @@ impl Stats {
     }
 
     pub fn text(&self) -> String {
-        format!("CPU {}%     MEM {}%     C: {} GB", self.cpu, self.mem, self.disk_free_gb)
+        let warn = if self.mem_warn { "     メモリ注意(押すと内訳)" } else { "" };
+        format!("CPU {}%     MEM {}%     C: {} GB{warn}", self.cpu, self.mem, self.disk_free_gb)
     }
 }

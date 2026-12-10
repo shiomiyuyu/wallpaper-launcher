@@ -112,6 +112,38 @@ fn window_icon(hwnd: HWND) -> Option<Icon> {
     }
 }
 
+/// Alt+Tab に出る窓と、その持ち主のプロセス番号
+pub fn windows_with_pid() -> Vec<(HWND, u32)> {
+    let mut c = Collect { me: HWND::default(), out: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut c as *mut Collect as isize));
+    }
+    c.out
+        .into_iter()
+        .map(|h| {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            (h, pid)
+        })
+        .collect()
+}
+
+/// 窓を開いているアプリの exe(小文字のパス)
+pub fn open_exes() -> std::collections::HashSet<String> {
+    let pids: std::collections::HashSet<u32> = windows_with_pid().into_iter().map(|(_, p)| p).collect();
+    pids.into_iter()
+        .filter_map(|pid| unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n);
+            let _ = CloseHandle(h);
+            r.ok()?;
+            Some(String::from_utf16_lossy(&buf[..n as usize]).to_lowercase())
+        })
+        .collect()
+}
+
 /// 開いているウィンドウを、前にある順に(先頭が一番前)
 pub fn list(me: HWND) -> Vec<WinEntry> {
     let mut c = Collect { me, out: Vec::new() };
